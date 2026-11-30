@@ -7,7 +7,10 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils.translation import gettext_lazy as _
 
-from .emails import enviar_email_boas_vindas_aluno
+from .emails import (
+    enviar_email_boas_vindas_aluno,
+    enviar_email_boas_vindas_bibliotecario,
+)
 from .models import PerfilUsuario
 from .validators import validar_matricula
 
@@ -65,7 +68,11 @@ def _gerar_username_unico(email, matricula):
 
 def _enviar_boas_vindas_pos_commit(perfil_id, senha_temporaria=None):
     perfil = PerfilUsuario.objects.select_related('turma').filter(pk=perfil_id).first()
-    if perfil is not None:
+    if perfil is None:
+        return
+    if perfil.tipo == PerfilUsuario.TIPO_BIBLIOTECARIO:
+        enviar_email_boas_vindas_bibliotecario(perfil, senha_temporaria=senha_temporaria)
+    else:
         enviar_email_boas_vindas_aluno(perfil, senha_temporaria=senha_temporaria)
 
 
@@ -77,11 +84,12 @@ def _validar_senha_para_usuario(senha, user_obj):
 
 
 @transaction.atomic
-def criar_aluno(
+def criar_usuario(
     *,
     nome,
     email,
     matricula,
+    tipo=PerfilUsuario.TIPO_ALUNO,
     turma=None,
     telefone=None,
     ativo=True,
@@ -90,12 +98,11 @@ def criar_aluno(
     enviar_email=True,
 ):
     """
-    Cria User + PerfilUsuario(ALUNO) atomicamente.
+    Cria User + PerfilUsuario (ALUNO ou BIBLIOTECARIO) atomicamente.
 
+    Contas criadas pela plataforma nunca recebem `is_staff` ou `is_superuser`.
     Se `senha` não for informada, gera uma senha temporária segura, força
     `precisa_trocar_senha=True` e agenda o e-mail de boas-vindas via `transaction.on_commit()`.
-    Retorna a tupla `(perfil, senha_temporaria)` — `senha_temporaria` é preenchida apenas
-    quando gerada automaticamente pelo sistema.
     """
     nome_limpo = (nome or '').strip()
     email_limpo = (email or '').strip().lower()
@@ -156,13 +163,14 @@ def criar_aluno(
         is_superuser=False,
     )
 
+    turma_efetiva = turma if tipo == PerfilUsuario.TIPO_ALUNO else None
     perfil = PerfilUsuario.objects.create(
         user=user,
         nome=nome_limpo,
         email=email_limpo,
         matricula=matricula_limpa,
-        tipo=PerfilUsuario.TIPO_ALUNO,
-        turma=turma,
+        tipo=tipo,
+        turma=turma_efetiva,
         telefone=telefone_limpo,
         ativo=bool(ativo),
         precisa_trocar_senha=bool(precisa_trocar_senha),
@@ -178,10 +186,63 @@ def criar_aluno(
     return perfil, senha_temporaria
 
 
+def criar_aluno(
+    *,
+    nome,
+    email,
+    matricula,
+    turma=None,
+    telefone=None,
+    ativo=True,
+    senha=None,
+    precisa_trocar_senha=True,
+    enviar_email=True,
+):
+    """Cria User + PerfilUsuario(ALUNO) atomicamente (wrapper retrocompatível)."""
+    return criar_usuario(
+        nome=nome,
+        email=email,
+        matricula=matricula,
+        tipo=PerfilUsuario.TIPO_ALUNO,
+        turma=turma,
+        telefone=telefone,
+        ativo=ativo,
+        senha=senha,
+        precisa_trocar_senha=precisa_trocar_senha,
+        enviar_email=enviar_email,
+    )
+
+
+def criar_bibliotecario(
+    *,
+    nome,
+    email,
+    matricula,
+    telefone=None,
+    ativo=True,
+    senha=None,
+    precisa_trocar_senha=True,
+    enviar_email=True,
+):
+    """Cria User (sem superusuário/staff) + PerfilUsuario(BIBLIOTECARIO) atomicamente."""
+    return criar_usuario(
+        nome=nome,
+        email=email,
+        matricula=matricula,
+        tipo=PerfilUsuario.TIPO_BIBLIOTECARIO,
+        turma=None,
+        telefone=telefone,
+        ativo=ativo,
+        senha=senha,
+        precisa_trocar_senha=precisa_trocar_senha,
+        enviar_email=enviar_email,
+    )
+
+
 @transaction.atomic
-def atualizar_aluno(perfil, **dados):
+def atualizar_usuario(perfil, *, ator_user=None, **dados):
     """
-    Atualiza PerfilUsuario(ALUNO) e sincroniza o User vinculado dentro de transação ACID.
+    Atualiza PerfilUsuario e sincroniza o User vinculado dentro de transação ACID.
 
     Bloqueia o registro de PerfilUsuario e depois o User (sem JOIN em FK anulável)
     para evitar condições de corrida no PostgreSQL.
@@ -240,7 +301,7 @@ def atualizar_aluno(perfil, **dados):
                 else:
                     perfil_travado.matricula = matricula_limpa
 
-    if 'turma' in dados:
+    if 'turma' in dados and perfil_travado.tipo == PerfilUsuario.TIPO_ALUNO:
         perfil_travado.turma = dados['turma']
 
     if 'telefone' in dados:
@@ -250,7 +311,16 @@ def atualizar_aluno(perfil, **dados):
         )
 
     if 'ativo' in dados:
-        perfil_travado.ativo = bool(dados['ativo'])
+        novo_ativo = bool(dados['ativo'])
+        if (
+            not novo_ativo
+            and ator_user is not None
+            and perfil_travado.user_id is not None
+            and perfil_travado.user_id == ator_user.id
+        ):
+            erros['ativo'] = [_('Você não pode desativar a sua própria conta.')]
+        else:
+            perfil_travado.ativo = novo_ativo
 
     if 'precisa_trocar_senha' in dados:
         perfil_travado.precisa_trocar_senha = bool(dados['precisa_trocar_senha'])
@@ -284,6 +354,11 @@ def atualizar_aluno(perfil, **dados):
 
     perfil_travado.save()
     return PerfilUsuario.objects.select_related('turma', 'user').get(pk=perfil_travado.pk)
+
+
+def atualizar_aluno(perfil, **dados):
+    """Atualiza PerfilUsuario(ALUNO) e User vinculado atomicamente."""
+    return atualizar_usuario(perfil, **dados)
 
 
 @transaction.atomic

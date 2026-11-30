@@ -5,6 +5,7 @@ import zipfile
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
+from django.contrib.messages import get_messages
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
@@ -693,3 +694,79 @@ class GestaoAcervoEResumoAPITests(CatalogoBaseMixin, APITestCase):
         self.assertEqual(resp.data['total_alunos'], 2)
         # 2 queries de auth (user + perfil) + 1 única query SQL agregada para todas as métricas
         self.assertLessEqual(len(ctx), 3)
+
+
+class AdminAranduTests(CatalogoBaseMixin, APITestCase):
+    """Testes da task T5.1 — Django Admin de Arandu e action ACID idempotente de devolução."""
+
+    def setUp(self):
+        super().setUp()
+        self.super_user = User.objects.create_superuser(
+            username='admin.arandu@arandu.edu.br',
+            email='admin.arandu@arandu.edu.br',
+            password='Super@2026Seguro',
+        )
+
+    def test_admin_changelist_e_action_devolver_emprestimo_acid_idempotente(self):
+        self.client.force_login(self.super_user)
+
+        resp_livros = self.client.get(reverse('admin:arandu_livro_changelist'))
+        self.assertEqual(resp_livros.status_code, status.HTTP_200_OK)
+
+        resp_livro_change = self.client.get(
+            reverse('admin:arandu_livro_change', args=[self.livro_aluguel.id])
+        )
+        self.assertEqual(resp_livro_change.status_code, status.HTTP_200_OK)
+        if self.livro_aluguel.arquivo_pdf:
+            self.assertContains(resp_livro_change, self.livro_aluguel.arquivo_pdf.name)
+
+        resp_cat_change = self.client.get(
+            reverse('admin:arandu_categoria_change', args=[self.livro_aluguel.categoria_id])
+        )
+        self.assertEqual(resp_cat_change.status_code, status.HTTP_200_OK)
+
+        emprestimo = Emprestimo.objects.create(
+            usuario=self.aluno_perfil,
+            livro=self.livro_aluguel,
+            data_prevista_devolucao=timezone.localdate() + timedelta(days=7),
+            status=Emprestimo.STATUS_ATIVO,
+        )
+        url_emp_list = reverse('admin:arandu_emprestimo_changelist')
+
+        # 1ª devolução via action ACID: incrementa estoque 2 -> 3 e emite messages.SUCCESS
+        resp_1 = self.client.post(
+            url_emp_list,
+            {
+                'action': 'marcar_como_devolvidos',
+                'index': 0,
+                'select_across': 0,
+                '_selected_action': [str(emprestimo.pk)],
+            },
+        )
+        self.assertEqual(resp_1.status_code, status.HTTP_302_FOUND)
+
+        emprestimo.refresh_from_db()
+        self.livro_aluguel.refresh_from_db()
+        self.assertEqual(emprestimo.status, Emprestimo.STATUS_DEVOLVIDO)
+        self.assertIsNotNone(emprestimo.data_devolucao)
+        self.assertEqual(self.livro_aluguel.quantidade_disponivel, 3)
+
+        msgs_1 = [str(m) for m in get_messages(resp_1.wsgi_request)]
+        self.assertTrue(any('1 empréstimo(s) devolvido(s)' in msg for msg in msgs_1), msgs_1)
+
+        # 2ª execução da mesma action: idempotente, estoque permanece em 3
+        resp_2 = self.client.post(
+            url_emp_list,
+            {
+                'action': 'marcar_como_devolvidos',
+                'index': 0,
+                'select_across': 0,
+                '_selected_action': [str(emprestimo.pk)],
+            },
+        )
+        self.assertEqual(resp_2.status_code, status.HTTP_302_FOUND)
+        self.livro_aluguel.refresh_from_db()
+        self.assertEqual(self.livro_aluguel.quantidade_disponivel, 3)
+
+        msgs_2 = [str(m) for m in get_messages(resp_2.wsgi_request)]
+        self.assertTrue(any('idempotência preservada' in msg for msg in msgs_2), msgs_2)

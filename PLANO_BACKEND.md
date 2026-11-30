@@ -23,9 +23,9 @@
 5. **Rotas sem mexer no Nginx**: todas as rotas da API ficam montadas sob `/api/...` em `core/urls.py`, funcionando tanto em `http://localhost:8080/api/...` quanto em `https://projetosd.local/api/...`.
 6. **Provisionamento Fechado de Usuários (sem autocadastro público)**:
    - Por ser um sistema de uso interno escolar, **não existe cadastro público aberto**.
-   - **1º nível (Bootstrap na EC2):** `python manage.py createsuperuser` cria o Superusuário inicial (equipe técnica / direção).
-   - **2º nível (Professores / Bibliotecários):** cadastrados exclusivamente pelo Superusuário no **Django Admin customizado (`/admin/`)** em um único formulário (criando `User` + `PerfilUsuario(tipo='BIBLIOTECARIO')` atomicamente e enviando e-mail de boas-vindas / definição de senha).
-   - **3º nível (Alunos):** cadastrados pelos Bibliotecários/Professores diretamente pelo frontend React (`/gestao/alunos` → `POST /api/gestao/alunos/`).
+   - **1º nível (Superusuário — exclusivo Django Admin `/admin/`):** criado pelos devs (`python manage.py createsuperuser`, `is_superuser=True`); é o **único** usuário que acessa o **Django Admin customizado (`/admin/`)**, onde cadastra/gerencia **Professores/Bibliotecários** em um único formulário (via `services.criar_bibliotecario` + `django.contrib.messages`) e executa ações administrativas/auditoria.
+   - **2º nível (Professores / Bibliotecários — dentro do site React):** cadastrados pelo Superusuário no `/admin/` (recebendo `is_staff=False, is_superuser=False`); fazem toda a operação escolar dentro do site (gerenciam acervo, alunos, turmas e empréstimos).
+   - **3º nível (Alunos — dentro do site React):** cadastrados pelos Professores/Bibliotecários diretamente pelo site (`/admin-acervo` → `POST /api/gestao/alunos/`).
 
 ---
 
@@ -138,7 +138,7 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 | **Gestão** | `GET /api/gestao/resumo/` | Bibliotecário | Métricas agregadas: `total_obras`, `emprestimos_ativos`, `em_atraso`, `total_leituras` |
 | **Gestão** | `GET/POST/PATCH /api/gestao/livros/` | Bibliotecário | CRUD + upload `multipart/form-data` (PDF + capa) + ativar/ocultar |
 | **Gestão** | `GET /api/gestao/livros/buscar-isbn/<isbn>/` | Bibliotecário | Consome **Open Library API** (fallback **Google Books API**) com timeout de 5s |
-| **Gestão** | `GET/POST/PATCH /api/gestao/alunos/` | Bibliotecário | Paginado; busca nome/matrícula/turma; cria `User` + `PerfilUsuario` atomicamente |
+| **Gestão** | `GET/POST/PATCH /api/gestao/alunos/` | Bibliotecário | Paginado; busca nome/matrícula/turma; cria `User` + `PerfilUsuario(ALUNO)` atomicamente |
 | **Gestão** | `GET/POST /api/gestao/turmas/` | Bibliotecário | CRUD simples de turmas |
 | **Gestão** | `GET /api/gestao/emprestimos/` | Bibliotecário | Paginado; busca aluno/matrícula/livro + filtro `status` |
 | **Público** | `GET /api/publico/acervo/` | Público | API aberta para outros sistemas/grupos + uso de sessão anônima (`request.session`) |
@@ -150,10 +150,11 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 
 > **Status Atual do Repositório (LEIA ANTES DE CODAR / USAR IA):**
 > - **Épico 1 (`T1.1` e `T1.2`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Dependências pinadas em `requirements.txt`, `core/settings.py` (DRF, JWT, `AranduPagination`, CORS, `LocaleMiddleware`, e-mail dev/prod, `PRIVATE_MEDIA_ROOT`, `/api/schema/` e `/api/docs/`), app `apps/contas` (`Turma`, `PerfilUsuario`, `validators.py`), app `apps/arandu` (`Categoria`, `Autor`, `Editora`, `Livro`, `Emprestimo`, `Avaliacao`, `RegistroAcesso`, `storage.py`, `validators.py`) e migrações iniciais (`contas/0001_initial.py` e `arandu/0001_initial.py`) **já estão implementados e testados no container `web` + PostgreSQL**.
-> - **Épico 2 (`T2.1`, `T2.2` e `T2.3`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Autenticação JWT por e-mail ou matrícula (`/api/auth/login/`, `/api/auth/refresh/`, `/api/auth/me/`), permissões `IsUsuarioAtivo` e `IsBibliotecario`, recuperação de senha (`/api/auth/esqueci-senha/`, `/api/auth/redefinir-senha/`), e-mails HTML com `humanize` (`reset_senha.html`, `boas_vindas_aluno.html`, `confirmacao_emprestimo.html`), gestão transacional ACID de alunos e turmas (`/api/gestao/alunos/`, `/api/gestao/turmas/`) e 19 testes automatizados (`apps/contas/tests.py`) passando 100%.
+> - **Épico 2 (`T2.1`, `T2.2` e `T2.3`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Autenticação JWT por e-mail ou matrícula (`/api/auth/login/`, `/api/auth/refresh/`, `/api/auth/me/`), permissões `IsUsuarioAtivo` e `IsBibliotecario`, recuperação de senha (`/api/auth/esqueci-senha/`, `/api/auth/redefinir-senha/`), e-mails HTML com `humanize` (`reset_senha.html`, `boas_vindas_aluno.html`, `confirmacao_emprestimo.html`), gestão transacional ACID de alunos e turmas (`/api/gestao/alunos/`, `/api/gestao/turmas/`), `criar_bibliotecario`/`atualizar_usuario` prontos em `services.py` para o Admin (`T5.1`) e testes automatizados (`apps/contas/tests.py`) passando 100%.
 > - **Épico 3 (`T3.1` e `T3.2`) — ✅ CONCLUÍDAS E VALIDADAS NO DOCKER + POSTGRESQL:** Regra híbrida PDF/EPUB (`Livro.formato`, `validar_arquivo_digital`, migration `arandu/0002_livro_formato_e_arquivo_digital.py`), catálogo paginado sem N+1 (`GET /api/livros/`, `GET /api/livros/<uuid>/`), filtros (`categoria`, `dominio_publico`, `disponivel`, `formato`, `autor`, `editora`, `ano_publicacao`), avaliações (`GET/POST /api/livros/<uuid>/avaliacoes/`), auxiliares (`/api/categorias/`, `/api/autores/`, `/api/editoras/`), gestão do acervo (`GET/POST/PATCH /api/gestao/livros/` com upload `multipart/form-data` PDF/EPUB + capa) e resumo agregado em 1 consulta SQL (`GET /api/gestao/resumo/`).
+> - **Épico 5 (`T5.1`) — ✅ IMPLEMENTADA *(Django Admin Avançado)*:** Todos os 9 modelos customizados com `fieldsets`, `TabularInline`, `autocomplete_fields`, provisionamento unificado de Professores/Bibliotecários pelo Superusuário via `services.py`, actions ACID (devolução idempotente + sincronização de atrasos + ativar/desativar contas e obras) com feedback via `django.contrib.messages` e testes em `apps/contas/tests.py` + `apps/arandu/tests.py`.
 > - **Correções de DX incluídas:** `init-services-projetosd-web.sh` normalizado para LF com `.gitattributes` (`*.sh text eol=lf`) e `manage.py` sem travar em `debugpy.wait_for_client()` (ativável via `DEBUGPY_WAIT_FOR_CLIENT=1`).
-> - **NÃO recrie** esses arquivos, modelos ou migrações. Próximas tasks: **`T3.3`**, **Épico 4** ou **Épico 5**.
+> - **NÃO recrie** esses arquivos, modelos ou migrações. Próximas tasks: **`T3.3`**, **Épico 4** ou **`T5.2` / `T5.3`**.
 > - **Ao subir o Docker localmente após puxar este commit (dentro de `backend/Arandu`):** rode `docker compose build web && docker compose up -d projetosd_db web && docker exec web python manage.py migrate`.
 
 ### Épico 1 — Fundação *(✅ CONCLUÍDO — desbloqueia o restante do time)*
@@ -206,7 +207,7 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 - **Branch:** `feat/contas-gestao-alunos`
 - **Arquivos:** `apps/contas/{services.py,serializers.py,views.py,urls.py}`
 - **Escopo:**
-  - [x] Criar `services.py` para cadastrar/editar/desativar aluno sincronizando `User` + `PerfilUsuario` dentro de `transaction.atomic()`.
+  - [x] Criar `services.py` para cadastrar/editar/desativar aluno sincronizando `User` + `PerfilUsuario` dentro de `transaction.atomic()` *(já generalizado com `criar_bibliotecario` e `atualizar_usuario` para uso do Superusuário no `/admin/` na `T5.1`)*.
   - [x] Se senha inicial não for enviada no `POST`, gerar senha temporária segura, retorná-la uma única vez no `201` e agendar e-mail via `transaction.on_commit()`.
   - [x] Expor `GET/POST/PATCH /api/gestao/alunos/` (paginado + busca por nome/matrícula/turma) e `GET/POST /api/gestao/turmas/`.
 - **Critério de aceite:** Desativar aluno via `PATCH` bloqueia o login imediatamente; criação gera e-mail apenas após commit confirmado.
@@ -275,13 +276,13 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 
 ### Épico 5 — Admin Customizado, Faker e Testes
 
-#### T5.1 — Django Admin Avançado (`fieldsets`, `inlines`, `messages`)
+#### T5.1 — Django Admin Avançado (`fieldsets`, `inlines`, `messages`) — ✅ IMPLEMENTADA
 - **Branch:** `feat/admin-customizado`
-- **Arquivos:** `apps/contas/{admin.py,services.py}`, `apps/arandu/admin.py`
+- **Arquivos:** `apps/contas/{admin.py,services.py,tests.py}`, `apps/arandu/{admin.py,tests.py}`
 - **Escopo:**
-  - [ ] Registrar todos os **9 modelos** com `fieldsets` organizados, `TabularInline`, `list_display`, `list_filter`, `search_fields` e `autocomplete_fields`.
-  - [ ] Customizar `PerfilUsuarioAdmin` em `apps/contas/admin.py` para permitir cadastrar novos **Bibliotecários/Professores** (e alunos, se necessário) em **um único formulário** (criando `User` + `PerfilUsuario` atomicamente via `services.py`, gerando senha temporária ou enviando link de definição de senha por e-mail em `on_commit` e notificando via `django.contrib.messages`).
-  - [ ] Criar actions customizadas (ex.: *"Marcar empréstimos selecionados como devolvidos"* chamando `devolver_emprestimo` ACID e exibindo feedback via `django.contrib.messages`).
+  - [x] Registrar todos os **9 modelos** com `fieldsets` organizados, `TabularInline`, `list_display`, `list_filter`, `search_fields` e `autocomplete_fields`.
+  - [x] Customizar `PerfilUsuarioAdmin` em `apps/contas/admin.py` como **fluxo oficial e exclusivo do Superusuário** para cadastrar/gerenciar **Professores/Bibliotecários** em **um único formulário** (usando `criar_usuario`/`atualizar_usuario` de `services.py`, gerando `senha_temporaria`, enviando e-mail em `on_commit` e exibindo feedback via `django.contrib.messages`). Todo o restante (alunos, turmas, acervo, empréstimos) é operado dentro do site React.
+  - [x] Criar actions customizadas (*"Marcar empréstimos selecionados como devolvidos (ACID)"*, *"Sincronizar atrasos"*, ativar/ocultar obras e ativar/desativar usuários/turmas) exibindo feedback via `django.contrib.messages`.
 - **Critério de aceite:** Todos os 9 modelos gerenciáveis em `/admin/` preservando integridade de estoque, e o Superusuário consegue provisionar um novo Bibliotecário/Professor em um único passo.
 
 #### T5.2 — Comando Faker (`python manage.py popular_banco`)
@@ -373,12 +374,12 @@ flowchart LR
 - [x] Grupo com 3 ou 4 integrantes (4 integrantes)
 - [x] Mínimo de 7 a 10 modelos (**9 modelos** implementados no Épico 1)
 - [x] Mínimo de 2 aplicações Django (`apps.contas` + `apps.arandu` no Épico 1)
-- [ ] Customização do Admin (`fieldsets`, `inlines`, `actions`) *(registro base pronto; customização avançada na T5.1)*
+- [x] Customização do Admin (`fieldsets`, `inlines`, `actions`) *(todos os 9 modelos customizados na T5.1)*
 - [x] Autenticação + Recuperação de senha + Envio de e-mail *(Épico 2)*
 - [x] Validação de dados (`validators.py`: ISBN, magic bytes PDF, tamanho, matrícula, nota — Épico 1)
-- [ ] Banco de dados PostgreSQL + transações ACID *(modelos/constraints no Épico 1; gestão de alunos ACID na T2.3; empréstimos ACID na T4.1)*
+- [ ] Banco de dados PostgreSQL + transações ACID *(modelos/constraints no Épico 1; gestão de alunos ACID na T2.3; action de devolução ACID na T5.1; empréstimos completos na T4.1)*
 - [x] Humanização (`django.contrib.humanize` nos e-mails HTML — Épico 2; comprovante na T4.3)
-- [ ] Framework de Mensagens (`django.contrib.messages` no Admin e views Django)
+- [x] Framework de Mensagens (`django.contrib.messages` no Admin — T5.1)
 - [x] Paginação (`AranduPagination` configurada em `core/pagination.py` — Épico 1)
 - [ ] *(Desejável)* Consumir API REST externa (Open Library / Google Books por ISBN)
 - [ ] *(Desejável)* Fornecer API para consumo externo (`/api/publico/acervo/` + `/api/docs/` — `/api/docs/` já pronto)

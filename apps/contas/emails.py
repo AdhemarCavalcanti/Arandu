@@ -91,6 +91,23 @@ def enviar_email_boas_vindas_aluno(perfil, senha_temporaria=None):
     )
 
 
+def enviar_email_boas_vindas_bibliotecario(perfil, senha_temporaria=None):
+    """Envia e-mail HTML de boas-vindas ao professor/bibliotecário recém-cadastrado."""
+    contexto = {
+        'perfil': perfil,
+        'senha_temporaria': senha_temporaria,
+        'login_url': construir_url_frontend('login'),
+        'cadastrado_em': perfil.criado_em or timezone.now(),
+        'escola_nome': ESCOLA_NOME,
+    }
+    return _enviar_email_html(
+        assunto='[Arandu] Seu acesso de Bibliotecário/Docente foi criado!',
+        destinatario=perfil.email,
+        template_name='emails/boas_vindas_aluno.html',
+        contexto=contexto,
+    )
+
+
 def enviar_email_confirmacao_emprestimo(emprestimo):
     """Envia e-mail HTML de confirmação de empréstimo digital (usado no Épico 4)."""
     contexto = {

@@ -4,8 +4,10 @@ from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
 from django.contrib.auth.tokens import default_token_generator
+from django.contrib.messages import get_messages
 from django.core import mail
 from django.core.cache import cache
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.urls import reverse
 from django.utils import timezone
@@ -17,7 +19,7 @@ from rest_framework.test import APITestCase
 from apps.arandu.models import Categoria, Emprestimo, Livro
 from apps.contas.emails import enviar_email_confirmacao_emprestimo
 from apps.contas.models import PerfilUsuario, Turma
-from apps.contas.services import criar_aluno
+from apps.contas.services import atualizar_usuario, criar_aluno, criar_bibliotecario
 
 User = get_user_model()
 
@@ -523,3 +525,118 @@ class GestaoAlunosTurmasTests(Epico2BaseMixin, APITestCase):
             mock_email.assert_called_once()
             _, kwargs = mock_email.call_args
             self.assertIsNone(kwargs['senha_temporaria'])
+
+    def test_criar_bibliotecario_e_trava_auto_desativacao(self):
+        with self.captureOnCommitCallbacks(execute=True):
+            perfil, senha_temp = criar_bibliotecario(
+                nome='Profa. Helena Vasconcelos',
+                email='helena.vasconcelos@arandu.edu.br',
+                matricula='PROF-2026-02',
+                telefone='(81) 98888-1234',
+            )
+
+        self.assertTrue(senha_temp)
+        self.assertEqual(perfil.tipo, PerfilUsuario.TIPO_BIBLIOTECARIO)
+        self.assertIsNone(perfil.turma)
+        self.assertTrue(perfil.precisa_trocar_senha)
+        self.assertFalse(perfil.user.is_superuser)
+        self.assertFalse(perfil.user.is_staff)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['helena.vasconcelos@arandu.edu.br'])
+
+        with self.assertRaises(ValidationError) as ctx:
+            atualizar_usuario(perfil, ator_user=perfil.user, ativo=False)
+        self.assertIn('ativo', ctx.exception.message_dict)
+
+
+class AdminContasTests(Epico2BaseMixin, APITestCase):
+    """Testes da task T5.1 — Provisionamento no Django Admin e actions com messages."""
+
+    def setUp(self):
+        super().setUp()
+        self.super_password = 'Super@2026Seguro'
+        self.super_user = User.objects.create_superuser(
+            username='admin.master@arandu.edu.br',
+            email='admin.master@arandu.edu.br',
+            password=self.super_password,
+            first_name='Admin',
+            last_name='Master',
+        )
+        self.super_perfil = PerfilUsuario.objects.create(
+            user=self.super_user,
+            nome='Admin Master',
+            email='admin.master@arandu.edu.br',
+            matricula='MASTER-2026-01',
+            tipo=PerfilUsuario.TIPO_BIBLIOTECARIO,
+            ativo=True,
+        )
+
+    def test_superusuario_cadastra_bibliotecario_pelo_admin_com_mensagem_e_email(self):
+        self.client.force_login(self.super_user)
+        url_add = reverse('admin:contas_perfilusuario_add')
+
+        resp_get = self.client.get(url_add)
+        self.assertEqual(resp_get.status_code, status.HTTP_200_OK)
+
+        with self.captureOnCommitCallbacks(execute=True):
+            resp_post = self.client.post(
+                url_add,
+                {
+                    'tipo': PerfilUsuario.TIPO_BIBLIOTECARIO,
+                    'nome': 'Profa. Clara Nunes',
+                    'email': 'clara.nunes@arandu.edu.br',
+                    'matricula': 'PROF-2026-07',
+                    'turma': '',
+                    'telefone': '(81) 97777-1234',
+                    'ativo': 'on',
+                    'precisa_trocar_senha': 'on',
+                    'senha_inicial': '',
+                },
+            )
+
+        self.assertEqual(resp_post.status_code, status.HTTP_302_FOUND)
+
+        perfil = PerfilUsuario.objects.select_related('user').get(matricula='PROF-2026-07')
+        self.assertEqual(perfil.tipo, PerfilUsuario.TIPO_BIBLIOTECARIO)
+        self.assertIsNotNone(perfil.user)
+        self.assertFalse(perfil.user.is_staff)
+        self.assertFalse(perfil.user.is_superuser)
+        self.assertTrue(perfil.precisa_trocar_senha)
+
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ['clara.nunes@arandu.edu.br'])
+
+        mensagens = [str(m) for m in get_messages(resp_post.wsgi_request)]
+        self.assertTrue(
+            any('Senha temporária (exibida uma única vez):' in msg for msg in mensagens),
+            mensagens,
+        )
+
+    def test_action_desativar_usuarios_no_admin_sincroniza_user_e_bloqueia_auto_desativacao(self):
+        self.client.force_login(self.super_user)
+        url_list = reverse('admin:contas_perfilusuario_changelist')
+
+        resp = self.client.post(
+            url_list,
+            {
+                'action': 'desativar_usuarios_selecionados',
+                'index': 0,
+                'select_across': 0,
+                '_selected_action': [str(self.super_perfil.pk), str(self.aluno_perfil.pk)],
+            },
+        )
+        self.assertEqual(resp.status_code, status.HTTP_302_FOUND)
+
+        self.aluno_perfil.refresh_from_db()
+        self.aluno_user.refresh_from_db()
+        self.super_perfil.refresh_from_db()
+        self.super_user.refresh_from_db()
+
+        self.assertFalse(self.aluno_perfil.ativo)
+        self.assertFalse(self.aluno_user.is_active)
+        self.assertTrue(self.super_perfil.ativo)
+        self.assertTrue(self.super_user.is_active)
+
+        mensagens = [str(m) for m in get_messages(resp.wsgi_request)]
+        self.assertTrue(any('não é permitido desativar a si mesmo' in msg for msg in mensagens), mensagens)
+        self.assertTrue(any('1 usuário(s) desativado(s)' in msg for msg in mensagens), mensagens)
