@@ -1,7 +1,5 @@
 from django.contrib import admin, messages
 from django.contrib.admin.widgets import AdminFileWidget
-from django.db import transaction
-from django.db.models import F
 from django.utils import timezone
 
 from .models import (
@@ -13,6 +11,7 @@ from .models import (
     Livro,
     RegistroAcesso,
 )
+from .services import ErroRegraEmprestimo, devolver_emprestimo
 from .storage import PrivateMediaStorage
 
 
@@ -25,37 +24,15 @@ class PrivateAdminFileWidget(AdminFileWidget):
         return bool(value and getattr(value, 'name', None))
 
 
-@transaction.atomic
 def _devolver_emprestimo_acid(emprestimo_id):
     """
-    Devolve um empréstimo de forma idempotente no Django Admin.
-
-    Trava sempre Livro -> Emprestimo para evitar deadlocks e garante
-    que devolver duas vezes não incremente `quantidade_disponivel` além do total.
+    Devolve um empréstimo de forma idempotente no Django Admin delegando à camada ACID.
     """
-    livro_id = (
-        Emprestimo.objects.filter(pk=emprestimo_id)
-        .values_list('livro_id', flat=True)
-        .first()
-    )
-    if livro_id is None:
+    try:
+        _, devolvido_agora = devolver_emprestimo(emprestimo_id)
+        return devolvido_agora
+    except ErroRegraEmprestimo:
         return False
-
-    livro = Livro.objects.select_for_update().get(pk=livro_id)
-    emp = Emprestimo.objects.select_for_update().get(pk=emprestimo_id)
-
-    if emp.status == Emprestimo.STATUS_DEVOLVIDO:
-        return False
-
-    emp.status = Emprestimo.STATUS_DEVOLVIDO
-    emp.data_devolucao = timezone.now()
-    emp.save(update_fields=['status', 'data_devolucao'])
-
-    Livro.objects.filter(
-        pk=livro.pk,
-        quantidade_disponivel__lt=F('quantidade_total'),
-    ).update(quantidade_disponivel=F('quantidade_disponivel') + 1)
-    return True
 
 
 class LivroInline(admin.TabularInline):

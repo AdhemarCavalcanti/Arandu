@@ -14,7 +14,7 @@ from rest_framework.views import APIView
 from apps.contas.models import PerfilUsuario
 from apps.contas.permissions import IsBibliotecario, IsUsuarioAtivo, obter_perfil_usuario
 
-from .filters import LivroFilter, LivroGestaoFilter
+from .filters import EmprestimoFilter, EmprestimoGestaoFilter, LivroFilter, LivroGestaoFilter
 from .models import Autor, Avaliacao, Categoria, Editora, Emprestimo, Livro, RegistroAcesso
 from .serializers import (
     AutorSerializer,
@@ -22,11 +22,21 @@ from .serializers import (
     AvaliacaoSerializer,
     CategoriaSerializer,
     EditoraSerializer,
+    EmprestimoCreateSerializer,
+    EmprestimoSerializer,
     GestaoResumoSerializer,
     LivroDetailSerializer,
     LivroGestaoSerializer,
     LivroGestaoWriteSerializer,
     LivroListSerializer,
+)
+from .services import (
+    ErroRegraEmprestimo,
+    devolver_emprestimo,
+    queryset_emprestimos_detalhados,
+    renovar_emprestimo,
+    sincronizar_atrasos,
+    solicitar_emprestimo,
 )
 
 
@@ -469,3 +479,207 @@ class GestaoResumoView(APIView):
             'total_alunos': int(row[6] or 0),
         }
         return Response(payload, status=status.HTTP_200_OK)
+
+
+def _resposta_erro_emprestimo(exc):
+    return Response(
+        {'detail': str(exc.message), 'code': exc.code},
+        status=exc.status_code,
+    )
+
+
+def _queryset_emprestimos():
+    return queryset_emprestimos_detalhados()
+
+
+@extend_schema_view(
+    retrieve=extend_schema(
+        tags=['Empréstimos'],
+        summary='Detalhar empréstimo',
+        responses={200: EmprestimoSerializer},
+    ),
+    create=extend_schema(
+        tags=['Empréstimos'],
+        summary='Solicitar novo empréstimo digital (transação ACID)',
+        request=EmprestimoCreateSerializer,
+        responses={201: EmprestimoSerializer},
+    ),
+)
+class EmprestimoViewSet(
+    mixins.CreateModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Operações transacionais ACID de empréstimos (solicitar, listar meus, devolver e renovar)."""
+
+    permission_classes = [IsAuthenticated, IsUsuarioAtivo]
+    http_method_names = ['get', 'post', 'head', 'options']
+    filter_backends = [DjangoFilterBackend, filters.OrderingFilter]
+    filterset_class = EmprestimoFilter
+    ordering_fields = ['data_emprestimo', 'data_prevista_devolucao', 'data_devolucao', 'status']
+    ordering = ['-data_emprestimo']
+    serializer_class = EmprestimoSerializer
+
+    def get_queryset(self):
+        base = _queryset_emprestimos()
+        user = getattr(self.request, 'user', None)
+        if user is not None and (user.is_superuser or user.is_staff):
+            return base
+        perfil = obter_perfil_usuario(user)
+        if perfil is None:
+            return base.none()
+        if perfil.eh_bibliotecario:
+            return base
+        return base.filter(usuario=perfil)
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return EmprestimoCreateSerializer
+        return EmprestimoSerializer
+
+    def retrieve(self, request, *args, **kwargs):
+        perfil = obter_perfil_usuario(request.user)
+        if perfil is not None:
+            sincronizar_atrasos(usuario=perfil)
+        return super().retrieve(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        perfil = obter_perfil_usuario(request.user)
+        if perfil is None:
+            return Response(
+                {
+                    'detail': _(
+                        'É necessário possuir um perfil escolar vinculado para solicitar empréstimos.'
+                    ),
+                    'code': 'perfil_nao_vinculado',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            emprestimo = solicitar_emprestimo(
+                usuario=perfil,
+                livro_id=serializer.validated_data['livro'],
+                observacoes=serializer.validated_data.get('observacoes'),
+            )
+        except ErroRegraEmprestimo as exc:
+            return _resposta_erro_emprestimo(exc)
+
+        dados = EmprestimoSerializer(emprestimo, context=self.get_serializer_context()).data
+        return Response(dados, status=status.HTTP_201_CREATED)
+
+    @extend_schema(
+        tags=['Empréstimos'],
+        summary='Listar meus empréstimos (paginado com filtro por status)',
+        responses={200: EmprestimoSerializer(many=True)},
+    )
+    @action(detail=False, methods=['get'], url_path='meus', url_name='meus')
+    def meus(self, request):
+        perfil = obter_perfil_usuario(request.user)
+        if perfil is None:
+            qs = _queryset_emprestimos().none()
+        else:
+            sincronizar_atrasos(usuario=perfil)
+            qs = self.filter_queryset(_queryset_emprestimos().filter(usuario=perfil))
+
+        page = self.paginate_queryset(qs)
+        if page is not None:
+            serializer = EmprestimoSerializer(
+                page,
+                many=True,
+                context=self.get_serializer_context(),
+            )
+            return self.get_paginated_response(serializer.data)
+
+        serializer = EmprestimoSerializer(
+            qs,
+            many=True,
+            context=self.get_serializer_context(),
+        )
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=['Empréstimos'],
+        summary='Devolver empréstimo (idempotente e ACID; dono ou bibliotecário)',
+        request=None,
+        responses={200: EmprestimoSerializer},
+    )
+    @action(detail=True, methods=['post'], url_path='devolver', url_name='devolver')
+    def devolver(self, request, pk=None):
+        perfil = obter_perfil_usuario(request.user)
+        try:
+            emprestimo, _ = devolver_emprestimo(
+                pk,
+                ator_perfil=perfil,
+                ator_user=request.user,
+            )
+        except ErroRegraEmprestimo as exc:
+            return _resposta_erro_emprestimo(exc)
+
+        serializer = EmprestimoSerializer(emprestimo, context=self.get_serializer_context())
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=['Empréstimos'],
+        summary='Renovar prazo do empréstimo (apenas titular, sem atraso e dentro do limite)',
+        request=None,
+        responses={200: EmprestimoSerializer},
+    )
+    @action(detail=True, methods=['post'], url_path='renovar', url_name='renovar')
+    def renovar(self, request, pk=None):
+        perfil = obter_perfil_usuario(request.user)
+        try:
+            emprestimo = renovar_emprestimo(pk, ator_perfil=perfil)
+        except ErroRegraEmprestimo as exc:
+            return _resposta_erro_emprestimo(exc)
+
+        serializer = EmprestimoSerializer(emprestimo, context=self.get_serializer_context())
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+
+@extend_schema_view(
+    list=extend_schema(
+        tags=['Gestão — Empréstimos'],
+        summary='Listar todos os empréstimos da biblioteca (Bibliotecário)',
+        responses={200: EmprestimoSerializer(many=True)},
+    ),
+    retrieve=extend_schema(
+        tags=['Gestão — Empréstimos'],
+        summary='Detalhar empréstimo na gestão (Bibliotecário)',
+        responses={200: EmprestimoSerializer},
+    ),
+)
+class EmprestimoGestaoViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Monitoramento completo de empréstimos exclusivo para bibliotecários."""
+
+    permission_classes = [IsAuthenticated, IsBibliotecario]
+    serializer_class = EmprestimoSerializer
+    filter_backends = [DjangoFilterBackend, filters.SearchFilter, filters.OrderingFilter]
+    filterset_class = EmprestimoGestaoFilter
+    search_fields = [
+        'usuario__nome',
+        'usuario__matricula',
+        'usuario__email',
+        'livro__titulo',
+        'livro__isbn',
+    ]
+    ordering_fields = ['data_emprestimo', 'data_prevista_devolucao', 'data_devolucao', 'status']
+    ordering = ['-data_emprestimo']
+
+    def get_queryset(self):
+        return _queryset_emprestimos().order_by('-data_emprestimo')
+
+    def list(self, request, *args, **kwargs):
+        sincronizar_atrasos()
+        return super().list(request, *args, **kwargs)
+
+    def retrieve(self, request, *args, **kwargs):
+        sincronizar_atrasos()
+        return super().retrieve(request, *args, **kwargs)

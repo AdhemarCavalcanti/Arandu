@@ -3,7 +3,7 @@ import uuid
 import django_filters
 from django.db.models import Q
 
-from .models import Livro
+from .models import Emprestimo, Livro
 
 
 class LivroFilter(django_filters.FilterSet):
@@ -82,3 +82,37 @@ class LivroGestaoFilter(LivroFilter):
 
     class Meta(LivroFilter.Meta):
         fields = LivroFilter.Meta.fields + ['ativo']
+
+
+class EmprestimoFilter(django_filters.FilterSet):
+    """Filtros dos empréstimos do usuário autenticado."""
+
+    status = django_filters.CharFilter(
+        field_name='status',
+        lookup_expr='iexact',
+        help_text='Filtra pelo status do empréstimo (ATIVO, ATRASADO ou DEVOLVIDO).',
+    )
+
+    class Meta:
+        model = Emprestimo
+        fields = ['status']
+
+
+class EmprestimoGestaoFilter(EmprestimoFilter):
+    """Filtros administrativos dos empréstimos no painel do bibliotecário."""
+
+    usuario = django_filters.UUIDFilter(
+        field_name='usuario_id',
+        help_text='Filtra por UUID do aluno/usuário.',
+    )
+    livro = django_filters.UUIDFilter(
+        field_name='livro_id',
+        help_text='Filtra por UUID da obra.',
+    )
+    turma = django_filters.UUIDFilter(
+        field_name='usuario__turma_id',
+        help_text='Filtra por UUID da turma do usuário.',
+    )
+
+    class Meta(EmprestimoFilter.Meta):
+        fields = EmprestimoFilter.Meta.fields + ['usuario', 'livro', 'turma']

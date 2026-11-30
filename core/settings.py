@@ -141,3 +141,9 @@ USE_L10N = True
 
 USE_TZ = True
 TIME_ZONE = 'America/Recife'
+
+# Política padrão de empréstimos digitais (sobrescrevível por ambiente)
+ARANDU_PRAZO_EMPRESTIMO_DIAS = int(os.getenv('ARANDU_PRAZO_EMPRESTIMO_DIAS', '14'))
+ARANDU_PRAZO_RENOVACAO_DIAS = int(os.getenv('ARANDU_PRAZO_RENOVACAO_DIAS', '7'))
+ARANDU_MAX_RENOVACOES = int(os.getenv('ARANDU_MAX_RENOVACOES', '2'))
+ARANDU_MAX_EMPRESTIMOS_ATIVOS = int(os.getenv('ARANDU_MAX_EMPRESTIMOS_ATIVOS', '5'))

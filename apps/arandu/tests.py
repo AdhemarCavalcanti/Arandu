@@ -1,18 +1,22 @@
 import io
 import shutil
 import tempfile
+import threading
 import zipfile
 from datetime import timedelta
 
 from django.contrib.auth import get_user_model
 from django.contrib.messages import get_messages
+from django.core import mail
 from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.db import connections
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APITestCase
+from rest_framework.test import APITestCase, APITransactionTestCase
 
 from apps.arandu.models import (
     Autor,
@@ -23,6 +27,7 @@ from apps.arandu.models import (
     Livro,
     RegistroAcesso,
 )
+from apps.arandu.services import ErroRegraEmprestimo, solicitar_emprestimo
 from apps.arandu.storage import private_storage
 from apps.arandu.validators import validar_arquivo_digital
 from apps.contas.models import PerfilUsuario, Turma
@@ -770,3 +775,294 @@ class AdminAranduTests(CatalogoBaseMixin, APITestCase):
 
         msgs_2 = [str(m) for m in get_messages(resp_2.wsgi_request)]
         self.assertTrue(any('idempotência preservada' in msg for msg in msgs_2), msgs_2)
+
+
+class EmprestimoAcidTests(CatalogoBaseMixin, APITestCase):
+    """Testes da task T4.1 — Serviço transacional ACID de empréstimos e endpoints."""
+
+    def test_solicitar_emprestimo_sucesso_decrementa_estoque_e_envia_email_on_commit(self):
+        self.autenticar_como('2026-01001', self.aluno_password)
+        mail.outbox.clear()
+
+        with self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(
+                reverse('emprestimos-list'),
+                {'livro': str(self.livro_aluguel.id), 'observacoes': 'Leitura bimestral'},
+                format='json',
+            )
+
+        self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.data)
+        self.assertEqual(resp.data['status'], Emprestimo.STATUS_ATIVO)
+        self.assertEqual(resp.data['livro'], str(self.livro_aluguel.id))
+        self.assertEqual(resp.data['usuario'], str(self.aluno_perfil.id))
+        self.assertEqual(resp.data['livro_detalhes']['quantidade_disponivel'], 1)
+        self.assertEqual(resp.data['observacoes'], 'Leitura bimestral')
+        self.assertTrue(resp.data['pode_ler'])
+        self.assertTrue(resp.data['pode_renovar'])
+
+        self.livro_aluguel.refresh_from_db()
+        self.assertEqual(self.livro_aluguel.quantidade_disponivel, 1)
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertIn(self.livro_aluguel.titulo, mail.outbox[0].subject)
+
+    def test_solicitar_emprestimo_regras_negocio_dominio_publico_duplicado_esgotado_e_atraso(self):
+        self.autenticar_como('2026-01001', self.aluno_password)
+        mail.outbox.clear()
+
+        # 1) Obra em domínio público não exige empréstimo
+        with self.captureOnCommitCallbacks(execute=True):
+            resp_dp = self.client.post(
+                reverse('emprestimos-list'),
+                {'livro': str(self.livro_dp_pdf.id)},
+                format='json',
+            )
+        self.assertEqual(resp_dp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_dp.data['code'], 'obra_dominio_publico')
+        self.livro_dp_pdf.refresh_from_db()
+        self.assertEqual(self.livro_dp_pdf.quantidade_disponivel, 1)
+        self.assertEqual(len(mail.outbox), 0)
+
+        # 2) Obra esgotada (quantidade_disponivel=0)
+        resp_esgotado = self.client.post(
+            reverse('emprestimos-list'),
+            {'livro': str(self.livro_esgotado.id)},
+            format='json',
+        )
+        self.assertEqual(resp_esgotado.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_esgotado.data['code'], 'sem_exemplares_disponiveis')
+
+        # 3) Empréstimo duplicado para a mesma obra
+        resp_ok = self.client.post(
+            reverse('emprestimos-list'),
+            {'livro': str(self.livro_aluguel.id)},
+            format='json',
+        )
+        self.assertEqual(resp_ok.status_code, status.HTTP_201_CREATED)
+
+        resp_dup = self.client.post(
+            reverse('emprestimos-list'),
+            {'livro': str(self.livro_aluguel.id)},
+            format='json',
+        )
+        self.assertEqual(resp_dup.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_dup.data['code'], 'emprestimo_duplicado')
+
+        # 4) Aluno com empréstimo vencido (mesmo ainda marcado como ATIVO) é atualizado para ATRASADO e bloqueado
+        emp_existente = Emprestimo.objects.get(pk=resp_ok.data['id'])
+        emp_existente.data_prevista_devolucao = timezone.localdate() - timedelta(days=2)
+        emp_existente.save(update_fields=['data_prevista_devolucao'])
+
+        livro_novo = Livro.objects.create(
+            titulo='O Cortiço',
+            categoria=self.cat_lit,
+            ano_publicacao=1890,
+            quantidade_total=2,
+            quantidade_disponivel=2,
+            dominio_publico=False,
+            ativo=True,
+            cadastrado_por=self.bib_perfil,
+        )
+        resp_atraso = self.client.post(
+            reverse('emprestimos-list'),
+            {'livro': str(livro_novo.id)},
+            format='json',
+        )
+        self.assertEqual(resp_atraso.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_atraso.data['code'], 'usuario_com_atraso')
+        emp_existente.refresh_from_db()
+        self.assertEqual(emp_existente.status, Emprestimo.STATUS_ATRASADO)
+        livro_novo.refresh_from_db()
+        self.assertEqual(livro_novo.quantidade_disponivel, 2)
+
+    def test_devolver_emprestimo_idempotente_e_permissoes(self):
+        emp = Emprestimo.objects.create(
+            usuario=self.aluno_perfil,
+            livro=self.livro_aluguel,
+            data_prevista_devolucao=timezone.localdate() + timedelta(days=7),
+            status=Emprestimo.STATUS_ATIVO,
+        )
+        url_devolver = reverse('emprestimos-devolver', args=[emp.id])
+
+        # Outro aluno não pode devolver o empréstimo alheio
+        self.autenticar_como('2026-01002', self.aluno_password)
+        resp_outro = self.client.post(url_devolver)
+        self.assertEqual(resp_outro.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Titular devolve e estoque sobe 2 -> 3
+        self.autenticar_como('2026-01001', self.aluno_password)
+        resp_1 = self.client.post(url_devolver)
+        self.assertEqual(resp_1.status_code, status.HTTP_200_OK, resp_1.data)
+        self.assertEqual(resp_1.data['status'], Emprestimo.STATUS_DEVOLVIDO)
+        self.assertIsNotNone(resp_1.data['data_devolucao'])
+        self.assertEqual(resp_1.data['livro_detalhes']['quantidade_disponivel'], 3)
+        self.livro_aluguel.refresh_from_db()
+        self.assertEqual(self.livro_aluguel.quantidade_disponivel, 3)
+
+        # 2ª devolução (idempotente) pelo bibliotecário mantém estoque em 3 (não ultrapassa quantidade_total)
+        self.autenticar_como('BIB-2026-10', self.bib_password)
+        resp_2 = self.client.post(url_devolver)
+        self.assertEqual(resp_2.status_code, status.HTTP_200_OK, resp_2.data)
+        self.assertEqual(resp_2.data['status'], Emprestimo.STATUS_DEVOLVIDO)
+        self.livro_aluguel.refresh_from_db()
+        self.assertEqual(self.livro_aluguel.quantidade_disponivel, 3)
+
+    def test_renovar_emprestimo_limite_atraso_e_apenas_titular(self):
+        prazo_inicial = timezone.localdate() + timedelta(days=5)
+        emp = Emprestimo.objects.create(
+            usuario=self.aluno_perfil,
+            livro=self.livro_aluguel,
+            data_prevista_devolucao=prazo_inicial,
+            status=Emprestimo.STATUS_ATIVO,
+        )
+        url_renovar = reverse('emprestimos-renovar', args=[emp.id])
+
+        # Outro aluno e bibliotecário recebem 403 (apenas titular pode renovar)
+        self.autenticar_como('2026-01002', self.aluno_password)
+        self.assertEqual(self.client.post(url_renovar).status_code, status.HTTP_403_FORBIDDEN)
+
+        self.autenticar_como('BIB-2026-10', self.bib_password)
+        self.assertEqual(self.client.post(url_renovar).status_code, status.HTTP_403_FORBIDDEN)
+
+        # Titular renova 2 vezes (0 -> 1 -> 2)
+        self.autenticar_como('2026-01001', self.aluno_password)
+        resp_r1 = self.client.post(url_renovar)
+        self.assertEqual(resp_r1.status_code, status.HTTP_200_OK, resp_r1.data)
+        self.assertEqual(resp_r1.data['renovacoes'], 1)
+        self.assertEqual(
+            resp_r1.data['data_prevista_devolucao'],
+            (prazo_inicial + timedelta(days=7)).isoformat(),
+        )
+        self.assertTrue(resp_r1.data['pode_renovar'])
+
+        resp_r2 = self.client.post(url_renovar)
+        self.assertEqual(resp_r2.status_code, status.HTTP_200_OK, resp_r2.data)
+        self.assertEqual(resp_r2.data['renovacoes'], 2)
+        self.assertFalse(resp_r2.data['pode_renovar'])
+
+        # 3ª tentativa rejeitada por limite
+        resp_r3 = self.client.post(url_renovar)
+        self.assertEqual(resp_r3.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_r3.data['code'], 'limite_renovacoes_atingido')
+
+        # Empréstimo vencido é marcado como ATRASADO e não pode ser renovado
+        emp.refresh_from_db()
+        emp.renovacoes = 0
+        emp.data_prevista_devolucao = timezone.localdate() - timedelta(days=1)
+        emp.save(update_fields=['renovacoes', 'data_prevista_devolucao'])
+
+        resp_vencido = self.client.post(url_renovar)
+        self.assertEqual(resp_vencido.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_vencido.data['code'], 'emprestimo_atrasado')
+        emp.refresh_from_db()
+        self.assertEqual(emp.status, Emprestimo.STATUS_ATRASADO)
+
+    def test_meus_emprestimos_gestao_emprestimos_e_comando_atualizar_atrasos(self):
+        emp_vencido = Emprestimo.objects.create(
+            usuario=self.aluno_perfil,
+            livro=self.livro_aluguel,
+            data_prevista_devolucao=timezone.localdate() - timedelta(days=3),
+            status=Emprestimo.STATUS_ATIVO,
+        )
+        emp_ativo_outro = Emprestimo.objects.create(
+            usuario=self.outro_aluno_perfil,
+            livro=self.livro_esgotado,
+            data_prevista_devolucao=timezone.localdate() + timedelta(days=10),
+            status=Emprestimo.STATUS_ATIVO,
+        )
+
+        # Management command sincroniza apenas o vencido
+        call_command('atualizar_atrasos')
+        emp_vencido.refresh_from_db()
+        emp_ativo_outro.refresh_from_db()
+        self.assertEqual(emp_vencido.status, Emprestimo.STATUS_ATRASADO)
+        self.assertEqual(emp_ativo_outro.status, Emprestimo.STATUS_ATIVO)
+
+        # GET /api/emprestimos/meus/ retorna somente os do aluno autenticado, paginado e filtrável
+        self.autenticar_como('2026-01001', self.aluno_password)
+        resp_meus = self.client.get(reverse('emprestimos-meus'), {'status': 'ATRASADO'})
+        self.assertEqual(resp_meus.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_meus.data['count'], 1)
+        self.assertEqual(resp_meus.data['results'][0]['id'], str(emp_vencido.id))
+
+        # Aluno recebe 403 em /api/gestao/emprestimos/
+        resp_gestao_aluno = self.client.get(reverse('gestao-emprestimos-list'))
+        self.assertEqual(resp_gestao_aluno.status_code, status.HTTP_403_FORBIDDEN)
+
+        # Bibliotecário lista todos com busca e filtro por turma/status
+        self.autenticar_como('BIB-2026-10', self.bib_password)
+        resp_gestao = self.client.get(
+            reverse('gestao-emprestimos-list'),
+            {'status': 'ATIVO', 'search': 'João', 'turma': str(self.turma_3a.id)},
+        )
+        self.assertEqual(resp_gestao.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_gestao.data['count'], 1)
+        self.assertEqual(resp_gestao.data['results'][0]['id'], str(emp_ativo_outro.id))
+
+
+class EmprestimoConcorrenciaTests(APITransactionTestCase):
+    """Testa lock pessimista PostgreSQL (`select_for_update`) com duas threads simultâneas."""
+
+    def test_duas_requisicoes_simultaneas_para_1_exemplar_concedem_apenas_1_emprestimo(self):
+        turma = Turma.objects.create(nome='2º Ano B', turno=Turma.TURNO_MANHA, ano_letivo=2026)
+        categoria = Categoria.objects.create(nome='Ficção Concorrência')
+
+        user_1 = User.objects.create_user('c1@arandu.edu.br', 'c1@arandu.edu.br', 'Senha@2026')
+        perfil_1 = PerfilUsuario.objects.create(
+            user=user_1,
+            nome='Aluno Concorrente 1',
+            email='c1@arandu.edu.br',
+            matricula='CONC-001',
+            tipo=PerfilUsuario.TIPO_ALUNO,
+            turma=turma,
+            ativo=True,
+        )
+        user_2 = User.objects.create_user('c2@arandu.edu.br', 'c2@arandu.edu.br', 'Senha@2026')
+        perfil_2 = PerfilUsuario.objects.create(
+            user=user_2,
+            nome='Aluno Concorrente 2',
+            email='c2@arandu.edu.br',
+            matricula='CONC-002',
+            tipo=PerfilUsuario.TIPO_ALUNO,
+            turma=turma,
+            ativo=True,
+        )
+
+        livro = Livro.objects.create(
+            titulo='Capitães da Areia',
+            categoria=categoria,
+            ano_publicacao=1937,
+            quantidade_total=1,
+            quantidade_disponivel=1,
+            dominio_publico=False,
+            ativo=True,
+        )
+
+        barreira = threading.Barrier(2)
+        sucessos = []
+        erros = []
+        trava_lista = threading.Lock()
+
+        def worker(perfil):
+            try:
+                barreira.wait(timeout=5)
+                emp = solicitar_emprestimo(perfil, livro.id, enviar_email=False)
+                with trava_lista:
+                    sucessos.append(emp.id)
+            except ErroRegraEmprestimo as exc:
+                with trava_lista:
+                    erros.append(exc.code)
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=worker, args=(perfil_1,))
+        t2 = threading.Thread(target=worker, args=(perfil_2,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=15)
+        t2.join(timeout=15)
+
+        self.assertEqual(len(sucessos), 1, f'Sucessos inesperados: {sucessos}, erros: {erros}')
+        self.assertEqual(erros, ['sem_exemplares_disponiveis'])
+        self.assertEqual(Emprestimo.objects.filter(livro=livro).count(), 1)
+        livro.refresh_from_db()
+        self.assertEqual(livro.quantidade_disponivel, 0)

@@ -152,9 +152,10 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 > - **Épico 1 (`T1.1` e `T1.2`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Dependências pinadas em `requirements.txt`, `core/settings.py` (DRF, JWT, `AranduPagination`, CORS, `LocaleMiddleware`, e-mail dev/prod, `PRIVATE_MEDIA_ROOT`, `/api/schema/` e `/api/docs/`), app `apps/contas` (`Turma`, `PerfilUsuario`, `validators.py`), app `apps/arandu` (`Categoria`, `Autor`, `Editora`, `Livro`, `Emprestimo`, `Avaliacao`, `RegistroAcesso`, `storage.py`, `validators.py`) e migrações iniciais (`contas/0001_initial.py` e `arandu/0001_initial.py`) **já estão implementados e testados no container `web` + PostgreSQL**.
 > - **Épico 2 (`T2.1`, `T2.2` e `T2.3`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Autenticação JWT por e-mail ou matrícula (`/api/auth/login/`, `/api/auth/refresh/`, `/api/auth/me/`), permissões `IsUsuarioAtivo` e `IsBibliotecario`, recuperação de senha (`/api/auth/esqueci-senha/`, `/api/auth/redefinir-senha/`), e-mails HTML com `humanize` (`reset_senha.html`, `boas_vindas_aluno.html`, `confirmacao_emprestimo.html`), gestão transacional ACID de alunos e turmas (`/api/gestao/alunos/`, `/api/gestao/turmas/`), `criar_bibliotecario`/`atualizar_usuario` prontos em `services.py` para o Admin (`T5.1`) e testes automatizados (`apps/contas/tests.py`) passando 100%.
 > - **Épico 3 (`T3.1` e `T3.2`) — ✅ CONCLUÍDAS E VALIDADAS NO DOCKER + POSTGRESQL:** Regra híbrida PDF/EPUB (`Livro.formato`, `validar_arquivo_digital`, migration `arandu/0002_livro_formato_e_arquivo_digital.py`), catálogo paginado sem N+1 (`GET /api/livros/`, `GET /api/livros/<uuid>/`), filtros (`categoria`, `dominio_publico`, `disponivel`, `formato`, `autor`, `editora`, `ano_publicacao`), avaliações (`GET/POST /api/livros/<uuid>/avaliacoes/`), auxiliares (`/api/categorias/`, `/api/autores/`, `/api/editoras/`), gestão do acervo (`GET/POST/PATCH /api/gestao/livros/` com upload `multipart/form-data` PDF/EPUB + capa) e resumo agregado em 1 consulta SQL (`GET /api/gestao/resumo/`).
+> - **Épico 4 (`T4.1`) — ✅ CONCLUÍDA *(Empréstimos ACID)*:** Camada transacional em `apps/arandu/services.py` (`sincronizar_atrasos`, `solicitar_emprestimo`, `devolver_emprestimo`, `renovar_emprestimo`) com lock ordenado `Livro → Emprestimo` (`select_for_update()`), `F()`, idempotência na devolução e e-mail em `transaction.on_commit()`, endpoints `/api/emprestimos/*` + `/api/gestao/emprestimos/`, management command `atualizar_atrasos` e testes ACID + concorrência em PostgreSQL.
 > - **Épico 5 (`T5.1`) — ✅ IMPLEMENTADA *(Django Admin Avançado)*:** Todos os 9 modelos customizados com `fieldsets`, `TabularInline`, `autocomplete_fields`, provisionamento unificado de Professores/Bibliotecários pelo Superusuário via `services.py`, actions ACID (devolução idempotente + sincronização de atrasos + ativar/desativar contas e obras) com feedback via `django.contrib.messages` e testes em `apps/contas/tests.py` + `apps/arandu/tests.py`.
 > - **Correções de DX incluídas:** `init-services-projetosd-web.sh` normalizado para LF com `.gitattributes` (`*.sh text eol=lf`) e `manage.py` sem travar em `debugpy.wait_for_client()` (ativável via `DEBUGPY_WAIT_FOR_CLIENT=1`).
-> - **NÃO recrie** esses arquivos, modelos ou migrações. Próximas tasks: **`T3.3`**, **Épico 4** ou **`T5.2` / `T5.3`**.
+> - **NÃO recrie** esses arquivos, modelos ou migrações. Próximas tasks: **`T4.2`**, **`T3.3`**, **`T4.3`** ou **`T5.2` / `T5.3`**.
 > - **Ao subir o Docker localmente após puxar este commit (dentro de `backend/Arandu`):** rode `docker compose build web && docker compose up -d projetosd_db web && docker exec web python manage.py migrate`.
 
 ### Épico 1 — Fundação *(✅ CONCLUÍDO — desbloqueia o restante do time)*
@@ -246,13 +247,13 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 
 ### Épico 4 — Empréstimos ACID, PDF Protegido, API Pública e i18n (`apps/arandu`)
 
-#### T4.1 — Serviço Transacional ACID de Empréstimos
+#### T4.1 — Serviço Transacional ACID de Empréstimos — ✅ CONCLUÍDA
 - **Branch:** `feat/arandu-emprestimos-acid`
-- **Arquivos:** `apps/arandu/{services.py,serializers.py,views.py,management/commands/atualizar_atrasos.py}`
+- **Arquivos:** `apps/arandu/{services.py,filters.py,serializers.py,views.py,urls.py,admin.py,tests.py,management/commands/atualizar_atrasos.py}`, `core/settings.py`
 - **Escopo:**
-  - [ ] Implementar `solicitar_emprestimo`, `devolver_emprestimo`, `renovar_emprestimo` e `sincronizar_atrasos` em `services.py` com `@transaction.atomic`, lock ordenado (`Livro` → `Emprestimo`), `F()`, idempotência e `transaction.on_commit()`.
-  - [ ] Expor `/api/emprestimos/meus/`, `POST /api/emprestimos/`, `/devolver/`, `/renovar/` e `GET /api/gestao/emprestimos/`.
-  - [ ] Criar management command `python manage.py atualizar_atrasos`.
+  - [x] Implementar `solicitar_emprestimo`, `devolver_emprestimo`, `renovar_emprestimo` e `sincronizar_atrasos` em `services.py` com `@transaction.atomic`, lock ordenado (`Livro` → `Emprestimo`), `F()`, idempotência e `transaction.on_commit()`.
+  - [x] Expor `/api/emprestimos/meus/`, `POST /api/emprestimos/`, `/devolver/`, `/renovar/` e `GET /api/gestao/emprestimos/`.
+  - [x] Criar management command `python manage.py atualizar_atrasos`.
 - **Critério de aceite:** Dois pedidos para livro com 1 exemplar só permitem 1 empréstimo; devolução dupla não ultrapassa `quantidade_total`; aluno com atraso não pode pegar novos livros.
 
 #### T4.2 — Endpoints Protegidos `/ler/` vs `/download/`
@@ -377,7 +378,7 @@ flowchart LR
 - [x] Customização do Admin (`fieldsets`, `inlines`, `actions`) *(todos os 9 modelos customizados na T5.1)*
 - [x] Autenticação + Recuperação de senha + Envio de e-mail *(Épico 2)*
 - [x] Validação de dados (`validators.py`: ISBN, magic bytes PDF, tamanho, matrícula, nota — Épico 1)
-- [ ] Banco de dados PostgreSQL + transações ACID *(modelos/constraints no Épico 1; gestão de alunos ACID na T2.3; action de devolução ACID na T5.1; empréstimos completos na T4.1)*
+- [x] Banco de dados PostgreSQL + transações ACID *(modelos/constraints no Épico 1; gestão de alunos ACID na T2.3; action de devolução ACID na T5.1; empréstimos ACID e concorrência na T4.1)*
 - [x] Humanização (`django.contrib.humanize` nos e-mails HTML — Épico 2; comprovante na T4.3)
 - [x] Framework de Mensagens (`django.contrib.messages` no Admin — T5.1)
 - [x] Paginação (`AranduPagination` configurada em `core/pagination.py` — Épico 1)

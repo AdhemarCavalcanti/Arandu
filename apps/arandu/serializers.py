@@ -6,9 +6,11 @@ from django.utils.translation import gettext_lazy as _
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
+from apps.contas.models import PerfilUsuario
 from apps.contas.permissions import obter_perfil_usuario
 
 from .models import Autor, Avaliacao, Categoria, Editora, Emprestimo, Livro
+from .services import obter_max_renovacoes
 from .validators import detectar_formato_arquivo, validar_arquivo_digital, validar_isbn
 
 
@@ -541,3 +543,108 @@ class GestaoResumoSerializer(serializers.Serializer):
     total_leituras = serializers.IntegerField()
     total_downloads = serializers.IntegerField()
     total_alunos = serializers.IntegerField()
+
+
+class EmprestimoLivroDetalhesSerializer(serializers.ModelSerializer):
+    """Resumo da obra dentro de um empréstimo — nunca expõe a URL direta do arquivo privado."""
+
+    autores = AutorResumoSerializer(many=True, read_only=True)
+    categoria = CategoriaResumoSerializer(read_only=True)
+    editora = EditoraResumoSerializer(read_only=True)
+    formato_display = serializers.CharField(source='get_formato_display', read_only=True)
+
+    class Meta:
+        model = Livro
+        fields = [
+            'id',
+            'titulo',
+            'autores',
+            'categoria',
+            'editora',
+            'capa',
+            'formato',
+            'formato_display',
+            'dominio_publico',
+            'quantidade_disponivel',
+            'quantidade_total',
+        ]
+        read_only_fields = fields
+
+
+class EmprestimoUsuarioDetalhesSerializer(serializers.ModelSerializer):
+    """Resumo do usuário vinculado ao empréstimo."""
+
+    turma_nome = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PerfilUsuario
+        fields = ['id', 'nome', 'email', 'matricula', 'turma_nome']
+        read_only_fields = fields
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_turma_nome(self, obj):
+        return obj.turma.nome if obj.turma is not None else None
+
+
+class EmprestimoSerializer(serializers.ModelSerializer):
+    """Representação completa de um empréstimo digital com permissões e flags de renovação."""
+
+    livro = serializers.UUIDField(source='livro_id', read_only=True)
+    livro_detalhes = EmprestimoLivroDetalhesSerializer(source='livro', read_only=True)
+    usuario = serializers.UUIDField(source='usuario_id', read_only=True)
+    usuario_detalhes = EmprestimoUsuarioDetalhesSerializer(source='usuario', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    max_renovacoes = serializers.SerializerMethodField()
+    pode_renovar = serializers.SerializerMethodField()
+    dias_restantes = serializers.IntegerField(read_only=True)
+    esta_vencido = serializers.BooleanField(read_only=True)
+    pode_ler = serializers.BooleanField(read_only=True)
+    pode_baixar = serializers.BooleanField(read_only=True)
+
+    class Meta:
+        model = Emprestimo
+        fields = [
+            'id',
+            'livro',
+            'livro_detalhes',
+            'usuario',
+            'usuario_detalhes',
+            'data_emprestimo',
+            'data_prevista_devolucao',
+            'data_devolucao',
+            'status',
+            'status_display',
+            'renovacoes',
+            'max_renovacoes',
+            'pode_renovar',
+            'dias_restantes',
+            'esta_vencido',
+            'pode_ler',
+            'pode_baixar',
+            'observacoes',
+        ]
+        read_only_fields = fields
+
+    @extend_schema_field(serializers.IntegerField)
+    def get_max_renovacoes(self, obj):
+        return obter_max_renovacoes()
+
+    @extend_schema_field(serializers.BooleanField)
+    def get_pode_renovar(self, obj):
+        return (
+            obj.status == Emprestimo.STATUS_ATIVO
+            and obj.data_prevista_devolucao >= timezone.localdate()
+            and obj.renovacoes < obter_max_renovacoes()
+        )
+
+
+class EmprestimoCreateSerializer(serializers.Serializer):
+    """Payload de solicitação de um novo empréstimo digital."""
+
+    livro = serializers.UUIDField(required=True)
+    observacoes = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        allow_null=True,
+        max_length=1000,
+    )
