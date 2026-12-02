@@ -1,4 +1,5 @@
 import os
+import sys
 from datetime import timedelta
 
 IS_PRODUCTION = os.getenv("IS_PRODUCTION", 'False').lower() in ('1', 'true', 't', 'yes', 'y')
@@ -124,6 +125,33 @@ if 'AUTH_PASSWORD_VALIDATORS' not in globals():
 MEDIA_URL = '/media/'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')  # noqa: F405
 PRIVATE_MEDIA_ROOT = os.path.join(BASE_DIR, 'private_media')  # noqa: F405
+
+# Object Storage S3-compatível (MinIO local ou AWS S3 em produção)
+# Durante `manage.py test`, usa storage local temporário por padrão (testes S3 usam @override_settings).
+RUNNING_TESTS = 'test' in sys.argv
+USE_S3_STORAGE = (
+    not RUNNING_TESTS
+    and os.getenv('USE_S3_STORAGE', 'False').lower() in ('1', 'true', 't', 'yes', 'y')
+)
+AWS_ACCESS_KEY_ID = os.getenv('AWS_ACCESS_KEY_ID', '') or None
+AWS_SECRET_ACCESS_KEY = os.getenv('AWS_SECRET_ACCESS_KEY', '') or None
+AWS_STORAGE_BUCKET_NAME = os.getenv('AWS_STORAGE_BUCKET_NAME', 'arandu-acervo')
+AWS_PRIVATE_STORAGE_BUCKET_NAME = (
+    os.getenv('AWS_PRIVATE_STORAGE_BUCKET_NAME', '') or AWS_STORAGE_BUCKET_NAME
+)
+AWS_S3_REGION_NAME = os.getenv('AWS_S3_REGION_NAME', 'us-east-1')
+AWS_S3_ENDPOINT_URL = os.getenv('AWS_S3_ENDPOINT_URL', '') or None
+AWS_S3_PUBLIC_DOMAIN = os.getenv('AWS_S3_PUBLIC_DOMAIN', '') or None
+AWS_S3_URL_PROTOCOL = os.getenv('AWS_S3_URL_PROTOCOL', 'https:' if IS_PRODUCTION else 'http:')
+AWS_S3_ADDRESSING_STYLE = os.getenv('AWS_S3_ADDRESSING_STYLE', 'auto' if IS_PRODUCTION else 'path')
+AWS_PUBLIC_MEDIA_LOCATION = os.getenv('AWS_PUBLIC_MEDIA_LOCATION', 'public').strip('/')
+AWS_PRIVATE_MEDIA_LOCATION = os.getenv('AWS_PRIVATE_MEDIA_LOCATION', 'private').strip('/')
+AWS_S3_SIGNATURE_VERSION = 's3v4'
+AWS_DEFAULT_ACL = None
+AWS_S3_FILE_OVERWRITE = False
+
+if USE_S3_STORAGE:
+    DEFAULT_FILE_STORAGE = 'apps.arandu.storage.PublicMediaStorage'
 
 # Internationalization
 # https://docs.djangoproject.com/en/3.2/topics/i18n/

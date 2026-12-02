@@ -65,6 +65,18 @@ services:
       - EMAIL_HOST_USER
       - DEFAULT_FROM_EMAIL
       - EMAIL_HOST_PASSWORD_FILE=/run/secrets/email_pass
+      - USE_S3_STORAGE
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_STORAGE_BUCKET_NAME
+      - AWS_PRIVATE_STORAGE_BUCKET_NAME
+      - AWS_S3_REGION_NAME
+      - AWS_S3_ENDPOINT_URL
+      - AWS_S3_PUBLIC_DOMAIN
+      - AWS_S3_URL_PROTOCOL
+      - AWS_S3_ADDRESSING_STYLE
+      - AWS_PUBLIC_MEDIA_LOCATION
+      - AWS_PRIVATE_MEDIA_LOCATION
       # https://stackoverflow.com/questions/76003473/how-to-disable-debugger-warnings-about-frozen-modules-when-using-nbconvert-execu
       - PYDEVD_DISABLE_FILE_VALIDATION=1
     secrets:
