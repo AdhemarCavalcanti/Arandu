@@ -12,7 +12,9 @@ from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
-from django.db import connections
+from django.core.signals import request_finished
+from django.db import close_old_connections, connections
+from django.test import TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
@@ -28,7 +30,7 @@ from apps.arandu.models import (
     RegistroAcesso,
 )
 from apps.arandu.services import ErroRegraEmprestimo, solicitar_emprestimo
-from apps.arandu.storage import private_storage
+from apps.arandu.storage import PrivateMediaStorage, PublicMediaStorage, private_storage
 from apps.arandu.validators import validar_arquivo_digital
 from apps.contas.models import PerfilUsuario, Turma
 
@@ -1066,3 +1068,177 @@ class EmprestimoConcorrenciaTests(APITransactionTestCase):
         self.assertEqual(Emprestimo.objects.filter(livro=livro).count(), 1)
         livro.refresh_from_db()
         self.assertEqual(livro.quantidade_disponivel, 0)
+
+
+class StorageBucketTests(TestCase):
+    """Valida a abstração de bucket S3/MinIO vs disco local sem expor URL privada."""
+
+    def test_private_storage_nunca_expoe_url_publica_no_disco_ou_s3(self):
+        storage_local = PrivateMediaStorage()
+        with self.assertRaises(ValueError):
+            storage_local.url('livros/pdfs/obra.pdf')
+
+        with override_settings(
+            USE_S3_STORAGE=True,
+            AWS_ACCESS_KEY_ID='arandu_minio',
+            AWS_SECRET_ACCESS_KEY='arandu_minio_secret_2026',
+            AWS_STORAGE_BUCKET_NAME='arandu-acervo',
+            AWS_PRIVATE_STORAGE_BUCKET_NAME='arandu-acervo',
+            AWS_S3_ENDPOINT_URL='http://minio:9000',
+            AWS_PRIVATE_MEDIA_LOCATION='private',
+        ):
+            storage_s3 = PrivateMediaStorage()
+            backend = storage_s3.get_backend()
+            self.assertEqual(backend.bucket_name, 'arandu-acervo')
+            self.assertEqual(backend.location, 'private')
+            with self.assertRaises(ValueError):
+                storage_s3.url('livros/pdfs/obra.pdf')
+
+    @override_settings(
+        USE_S3_STORAGE=True,
+        AWS_ACCESS_KEY_ID='arandu_minio',
+        AWS_SECRET_ACCESS_KEY='arandu_minio_secret_2026',
+        AWS_STORAGE_BUCKET_NAME='arandu-acervo',
+        AWS_S3_ENDPOINT_URL='http://minio:9000',
+        AWS_S3_PUBLIC_DOMAIN='localhost:19000/arandu-acervo',
+        AWS_S3_URL_PROTOCOL='http:',
+        AWS_S3_ADDRESSING_STYLE='path',
+        AWS_PUBLIC_MEDIA_LOCATION='public',
+    )
+    def test_public_media_storage_gera_url_do_prefixo_publico(self):
+        public_storage = PublicMediaStorage()
+        self.assertEqual(public_storage.bucket_name, 'arandu-acervo')
+        self.assertEqual(public_storage.location, 'public')
+        self.assertEqual(
+            public_storage.url('capas/teste.jpg'),
+            'http://localhost:19000/arandu-acervo/public/capas/teste.jpg',
+        )
+
+
+class ArquivoProtegidoTests(CatalogoBaseMixin, APITestCase):
+    """Testes da task T4.2 — Endpoints protegidos /ler/ e /download/ + RegistroAcesso."""
+
+    def _ler_stream(self, resp):
+        request_finished.disconnect(close_old_connections)
+        try:
+            return b''.join(resp.streaming_content)
+        finally:
+            request_finished.connect(close_old_connections)
+
+    def test_endpoints_exigem_autenticacao(self):
+        resp_ler = self.client.get(reverse('catalogo-livros-ler', args=[self.livro_dp_pdf.id]))
+        resp_dl = self.client.get(reverse('catalogo-livros-download', args=[self.livro_dp_pdf.id]))
+        self.assertEqual(resp_ler.status_code, status.HTTP_401_UNAUTHORIZED)
+        self.assertEqual(resp_dl.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_ler_obra_aluguel_exige_emprestimo_ativo_nao_vencido(self):
+        self.autenticar_como('2026-01001', self.aluno_password)
+        url_ler = reverse('catalogo-livros-ler', args=[self.livro_aluguel.id])
+
+        # Sem empréstimo -> 403 e nenhum RegistroAcesso criado
+        resp_sem = self.client.get(url_ler)
+        self.assertEqual(resp_sem.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp_sem.data['code'], 'emprestimo_necessario')
+        self.assertEqual(RegistroAcesso.objects.count(), 0)
+
+        # Com empréstimo ATIVO válido -> 200 inline PDF + headers + RegistroAcesso(LEITURA)
+        emp = Emprestimo.objects.create(
+            usuario=self.aluno_perfil,
+            livro=self.livro_aluguel,
+            data_prevista_devolucao=timezone.localdate() + timedelta(days=7),
+            status=Emprestimo.STATUS_ATIVO,
+        )
+        resp_ok = self.client.get(url_ler)
+        self.assertEqual(resp_ok.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_ok['Content-Type'], 'application/pdf')
+        self.assertIn('inline;', resp_ok['Content-Disposition'])
+        self.assertIn('private', resp_ok['Cache-Control'])
+        self.assertIn('no-store', resp_ok['Cache-Control'])
+        self.assertEqual(resp_ok['X-Content-Type-Options'], 'nosniff')
+        conteudo = self._ler_stream(resp_ok)
+        self.assertTrue(conteudo.startswith(b'%PDF-'))
+
+        acesso = RegistroAcesso.objects.get()
+        self.assertEqual(acesso.tipo, RegistroAcesso.TIPO_LEITURA)
+        self.assertEqual(acesso.usuario, self.aluno_perfil)
+        self.assertEqual(acesso.livro, self.livro_aluguel)
+        self.assertEqual(acesso.emprestimo, emp)
+
+        # Empréstimo vencido é sincronizado para ATRASADO e bloqueia /ler/
+        emp.data_prevista_devolucao = timezone.localdate() - timedelta(days=1)
+        emp.save(update_fields=['data_prevista_devolucao'])
+        resp_vencido = self.client.get(url_ler)
+        self.assertEqual(resp_vencido.status_code, status.HTTP_403_FORBIDDEN)
+        emp.refresh_from_db()
+        self.assertEqual(emp.status, Emprestimo.STATUS_ATRASADO)
+
+    def test_ler_liberado_para_bibliotecario_e_dominio_publico_pdf_mas_rejeita_epub(self):
+        # Bibliotecário lê obra de aluguel sem empréstimo
+        self.autenticar_como('BIB-2026-10', self.bib_password)
+        resp_bib = self.client.get(reverse('catalogo-livros-ler', args=[self.livro_aluguel.id]))
+        self.assertEqual(resp_bib.status_code, status.HTTP_200_OK)
+        self.assertTrue(self._ler_stream(resp_bib).startswith(b'%PDF-'))
+        self.assertEqual(
+            RegistroAcesso.objects.filter(
+                usuario=self.bib_perfil,
+                livro=self.livro_aluguel,
+                tipo=RegistroAcesso.TIPO_LEITURA,
+            ).count(),
+            1,
+        )
+
+        # Aluno lê obra de domínio público em PDF sem empréstimo
+        self.autenticar_como('2026-01002', self.aluno_password)
+        resp_dp_pdf = self.client.get(reverse('catalogo-livros-ler', args=[self.livro_dp_pdf.id]))
+        self.assertEqual(resp_dp_pdf.status_code, status.HTTP_200_OK)
+        self.assertTrue(self._ler_stream(resp_dp_pdf).startswith(b'%PDF-'))
+
+        # Leitor online rejeita obra EPUB com 400 (orientando usar /download/)
+        resp_dp_epub = self.client.get(reverse('catalogo-livros-ler', args=[self.livro_dp_epub.id]))
+        self.assertEqual(resp_dp_epub.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(resp_dp_epub.data['code'], 'formato_nao_suportado_leitor')
+
+    def test_download_bloqueia_aluguel_temporario_e_libera_dominio_publico_pdf_e_epub(self):
+        # Mesmo com empréstimo ativo, obra de aluguel temporário retorna 403 no /download/
+        Emprestimo.objects.create(
+            usuario=self.aluno_perfil,
+            livro=self.livro_aluguel,
+            data_prevista_devolucao=timezone.localdate() + timedelta(days=7),
+            status=Emprestimo.STATUS_ATIVO,
+        )
+        self.autenticar_como('2026-01001', self.aluno_password)
+
+        resp_bloqueado = self.client.get(
+            reverse('catalogo-livros-download', args=[self.livro_aluguel.id])
+        )
+        self.assertEqual(resp_bloqueado.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(resp_bloqueado.data['code'], 'download_bloqueado')
+        self.assertEqual(
+            RegistroAcesso.objects.filter(tipo=RegistroAcesso.TIPO_DOWNLOAD).count(),
+            0,
+        )
+
+        # Domínio público PDF -> download direto (attachment) sem empréstimo
+        resp_pdf = self.client.get(
+            reverse('catalogo-livros-download', args=[self.livro_dp_pdf.id])
+        )
+        self.assertEqual(resp_pdf.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_pdf['Content-Type'], 'application/pdf')
+        self.assertIn('attachment;', resp_pdf['Content-Disposition'])
+        self.assertTrue(self._ler_stream(resp_pdf).startswith(b'%PDF-'))
+
+        # Domínio público EPUB -> download direto (attachment application/epub+zip)
+        resp_epub = self.client.get(
+            reverse('catalogo-livros-download', args=[self.livro_dp_epub.id])
+        )
+        self.assertEqual(resp_epub.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp_epub['Content-Type'], 'application/epub+zip')
+        self.assertIn('attachment;', resp_epub['Content-Disposition'])
+        self.assertTrue(self._ler_stream(resp_epub).startswith(b'PK'))
+
+        downloads = RegistroAcesso.objects.filter(
+            usuario=self.aluno_perfil,
+            tipo=RegistroAcesso.TIPO_DOWNLOAD,
+        )
+        self.assertEqual(downloads.count(), 2)
+        self.assertTrue(all(reg.emprestimo is None for reg in downloads))

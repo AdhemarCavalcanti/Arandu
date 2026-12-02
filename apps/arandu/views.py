@@ -1,10 +1,23 @@
+import os
+
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.core.validators import validate_ipv46_address
 from django.db import connection
 from django.db.models import Avg, Count, FloatField, IntegerField, OuterRef, Prefetch, Q, Subquery, Value
 from django.db.models.functions import Coalesce
+from django.http import FileResponse
+from django.utils import timezone
+from django.utils.text import slugify
 from django.utils.translation import gettext_lazy as _
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema, extend_schema_view
 from rest_framework import filters, mixins, status, viewsets
+
+try:
+    from botocore.exceptions import ClientError
+except ImportError:  # pragma: no cover
+    ClientError = None
 from rest_framework.decorators import action
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.permissions import IsAuthenticated
@@ -211,6 +224,199 @@ class LivroCatalogoViewSet(
             dados,
             status=status.HTTP_201_CREATED if criada else status.HTTP_200_OK,
         )
+
+    @extend_schema(
+        tags=['Leitura e Download Protegidos'],
+        summary='Ler obra em PDF online (streaming inline protegido)',
+        responses={(200, 'application/pdf'): OpenApiTypes.BINARY},
+    )
+    @action(detail=True, methods=['get'], url_path='ler', url_name='ler')
+    def ler(self, request, pk=None):
+        livro = self.get_object()
+        perfil = obter_perfil_usuario(request.user)
+        if perfil is not None:
+            sincronizar_atrasos(usuario=perfil)
+
+        if not livro.possui_arquivo:
+            return Response(
+                {
+                    'detail': _('Esta obra ainda não possui arquivo digital disponível.'),
+                    'code': 'arquivo_indisponivel',
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        if livro.formato != Livro.FORMATO_PDF:
+            return Response(
+                {
+                    'detail': _(
+                        'O leitor online da plataforma suporta apenas arquivos PDF. Use o download para obras em EPUB.'
+                    ),
+                    'code': 'formato_nao_suportado_leitor',
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        eh_staff = bool(request.user.is_superuser or request.user.is_staff)
+        eh_bib = bool(perfil and perfil.eh_bibliotecario)
+        emprestimo_ativo = None
+
+        if not (livro.dominio_publico or eh_staff or eh_bib):
+            if perfil is not None:
+                emprestimo_ativo = (
+                    Emprestimo.objects.filter(
+                        usuario=perfil,
+                        livro=livro,
+                        status=Emprestimo.STATUS_ATIVO,
+                        data_prevista_devolucao__gte=timezone.localdate(),
+                    )
+                    .order_by('-data_emprestimo')
+                    .first()
+                )
+            if emprestimo_ativo is None:
+                return Response(
+                    {
+                        'detail': _(
+                            'É necessário possuir um empréstimo ativo desta obra para lê-la na plataforma.'
+                        ),
+                        'code': 'emprestimo_necessario',
+                    },
+                    status=status.HTTP_403_FORBIDDEN,
+                )
+
+        arquivo = _abrir_arquivo_livro(livro)
+        if arquivo is None:
+            return Response(
+                {
+                    'detail': _('O arquivo digital desta obra não foi localizado no armazenamento.'),
+                    'code': 'arquivo_nao_encontrado_storage',
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        RegistroAcesso.objects.create(
+            usuario=perfil,
+            livro=livro,
+            emprestimo=emprestimo_ativo,
+            tipo=RegistroAcesso.TIPO_LEITURA,
+            ip=_obter_ip_cliente(request),
+        )
+
+        response = FileResponse(
+            arquivo,
+            as_attachment=False,
+            filename=_nome_arquivo_entrega(livro),
+            content_type='application/pdf',
+        )
+        response['Cache-Control'] = 'private, no-store, no-cache, must-revalidate'
+        response['Pragma'] = 'no-cache'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+    @extend_schema(
+        tags=['Leitura e Download Protegidos'],
+        summary='Baixar obra em domínio público (PDF ou EPUB)',
+        responses={
+            (200, 'application/pdf'): OpenApiTypes.BINARY,
+            (200, 'application/epub+zip'): OpenApiTypes.BINARY,
+        },
+    )
+    @action(detail=True, methods=['get'], url_path='download', url_name='download')
+    def download(self, request, pk=None):
+        livro = self.get_object()
+
+        if not livro.dominio_publico:
+            return Response(
+                {
+                    'detail': _(
+                        'Obras em aluguel temporário estão disponíveis apenas para leitura online na plataforma.'
+                    ),
+                    'code': 'download_bloqueado',
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        if not livro.possui_arquivo:
+            return Response(
+                {
+                    'detail': _('Esta obra ainda não possui arquivo digital disponível.'),
+                    'code': 'arquivo_indisponivel',
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        arquivo = _abrir_arquivo_livro(livro)
+        if arquivo is None:
+            return Response(
+                {
+                    'detail': _('O arquivo digital desta obra não foi localizado no armazenamento.'),
+                    'code': 'arquivo_nao_encontrado_storage',
+                },
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        perfil = obter_perfil_usuario(request.user)
+        RegistroAcesso.objects.create(
+            usuario=perfil,
+            livro=livro,
+            emprestimo=None,
+            tipo=RegistroAcesso.TIPO_DOWNLOAD,
+            ip=_obter_ip_cliente(request),
+        )
+
+        content_type = (
+            'application/epub+zip'
+            if livro.formato == Livro.FORMATO_EPUB
+            else 'application/pdf'
+        )
+        response = FileResponse(
+            arquivo,
+            as_attachment=True,
+            filename=_nome_arquivo_entrega(livro),
+            content_type=content_type,
+        )
+        response['Cache-Control'] = 'private, no-store'
+        response['X-Content-Type-Options'] = 'nosniff'
+        return response
+
+
+def _obter_ip_cliente(request):
+    forwarded_for = request.META.get('HTTP_X_FORWARDED_FOR')
+    if forwarded_for:
+        candidato = forwarded_for.split(',')[0].strip()
+    else:
+        candidato = (request.META.get('REMOTE_ADDR') or '').strip()
+
+    if not candidato:
+        return None
+    try:
+        validate_ipv46_address(candidato)
+        return candidato
+    except DjangoValidationError:
+        return None
+
+
+def _nome_arquivo_entrega(livro):
+    extensao = '.epub' if livro.formato == Livro.FORMATO_EPUB else '.pdf'
+    base = slugify(livro.titulo)
+    if base:
+        return f'{base}{extensao}'
+    if livro.arquivo_pdf and livro.arquivo_pdf.name:
+        return os.path.basename(livro.arquivo_pdf.name)
+    return f'obra{extensao}'
+
+
+def _abrir_arquivo_livro(livro):
+    if not livro.arquivo_pdf or not livro.arquivo_pdf.name:
+        return None
+    try:
+        return livro.arquivo_pdf.open('rb')
+    except (FileNotFoundError, OSError):
+        return None
+    except Exception as exc:
+        if ClientError is not None and isinstance(exc, ClientError):
+            return None
+        raise
 
 
 class AuxiliarCatalogoPermissaoMixin:

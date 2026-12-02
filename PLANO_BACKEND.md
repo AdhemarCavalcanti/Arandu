@@ -44,11 +44,11 @@ Faker==24.14.0
 ```
 *(Após atualizar `requirements.txt`, rodar `docker compose build web` uma única vez.)*
 
-### 2.2 Segurança dos PDFs (`private_media/` vs `media/`)
-- **NUNCA** servir `livros/pdfs/` como mídia pública em `urls.py`, senão qualquer pessoa com a URL direta burla login, empréstimo e a regra de `dominio_publico=False`.
-- **Capas** ficam em `MEDIA_ROOT/capas/` (públicas).
-- **PDFs** ficam em `FileSystemStorage(location=BASE_DIR / 'private_media')` (privado) e **nunca** têm `.url` exposta nos serializers DRF.
-- Os arquivos PDF são entregues exclusivamente via `FileResponse` nas views `/api/livros/<uuid>/ler/` (`inline`, `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`) e `/api/livros/<uuid>/download/` (`attachment`).
+### 2.2 Segurança dos PDFs (`PrivateMediaStorage`: bucket privado `private/` vs público `public/`)
+- **NUNCA** servir `livros/pdfs/` como mídia pública em `urls.py` nem liberar leitura anônima no prefixo `private/` do bucket, senão qualquer pessoa com a URL direta burla login, empréstimo e a regra de `dominio_publico=False`.
+- **Capas** ficam no prefixo `public/capas/` (`PublicMediaStorage` no MinIO/S3 quando `USE_S3_STORAGE=1`, ou `MEDIA_ROOT/capas/` localmente).
+- **PDFs/EPUBs** ficam no prefixo `private/livros/pdfs/` via `PrivateMediaStorage` (`arandu-acervo` no MinIO em dev / AWS S3 privado em prod, ou `PRIVATE_MEDIA_ROOT` se `USE_S3_STORAGE=0`) e **nunca** têm `.url` exposta (`PrivateMediaStorage.url()` lança `ValueError`).
+- Os arquivos digitais são entregues exclusivamente via `FileResponse` nas views `/api/livros/<uuid>/ler/` (`inline`, `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`) e `/api/livros/<uuid>/download/` (`attachment`).
 - **Nota para o Frontend React**: `<iframe>` não envia header `Authorization: Bearer <token>`. O leitor no React (`pdfjs-dist`) deve buscar `/ler/` via `fetch`/`axios` com `responseType: 'arraybuffer'` e renderizar em `<canvas>`.
 - Adicionar `media/` e `private_media/` no `.gitignore`.
 
@@ -152,11 +152,11 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
 > - **Épico 1 (`T1.1` e `T1.2`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Dependências pinadas em `requirements.txt`, `core/settings.py` (DRF, JWT, `AranduPagination`, CORS, `LocaleMiddleware`, e-mail dev/prod, `PRIVATE_MEDIA_ROOT`, `/api/schema/` e `/api/docs/`), app `apps/contas` (`Turma`, `PerfilUsuario`, `validators.py`), app `apps/arandu` (`Categoria`, `Autor`, `Editora`, `Livro`, `Emprestimo`, `Avaliacao`, `RegistroAcesso`, `storage.py`, `validators.py`) e migrações iniciais (`contas/0001_initial.py` e `arandu/0001_initial.py`) **já estão implementados e testados no container `web` + PostgreSQL**.
 > - **Épico 2 (`T2.1`, `T2.2` e `T2.3`) — ✅ CONCLUÍDO E VALIDADO NO DOCKER + POSTGRESQL:** Autenticação JWT por e-mail ou matrícula (`/api/auth/login/`, `/api/auth/refresh/`, `/api/auth/me/`), permissões `IsUsuarioAtivo` e `IsBibliotecario`, recuperação de senha (`/api/auth/esqueci-senha/`, `/api/auth/redefinir-senha/`), e-mails HTML com `humanize` (`reset_senha.html`, `boas_vindas_aluno.html`, `confirmacao_emprestimo.html`), gestão transacional ACID de alunos e turmas (`/api/gestao/alunos/`, `/api/gestao/turmas/`), `criar_bibliotecario`/`atualizar_usuario` prontos em `services.py` para o Admin (`T5.1`) e testes automatizados (`apps/contas/tests.py`) passando 100%.
 > - **Épico 3 (`T3.1` e `T3.2`) — ✅ CONCLUÍDAS E VALIDADAS NO DOCKER + POSTGRESQL:** Regra híbrida PDF/EPUB (`Livro.formato`, `validar_arquivo_digital`, migration `arandu/0002_livro_formato_e_arquivo_digital.py`), catálogo paginado sem N+1 (`GET /api/livros/`, `GET /api/livros/<uuid>/`), filtros (`categoria`, `dominio_publico`, `disponivel`, `formato`, `autor`, `editora`, `ano_publicacao`), avaliações (`GET/POST /api/livros/<uuid>/avaliacoes/`), auxiliares (`/api/categorias/`, `/api/autores/`, `/api/editoras/`), gestão do acervo (`GET/POST/PATCH /api/gestao/livros/` com upload `multipart/form-data` PDF/EPUB + capa) e resumo agregado em 1 consulta SQL (`GET /api/gestao/resumo/`).
-> - **Épico 4 (`T4.1`) — ✅ CONCLUÍDA *(Empréstimos ACID)*:** Camada transacional em `apps/arandu/services.py` (`sincronizar_atrasos`, `solicitar_emprestimo`, `devolver_emprestimo`, `renovar_emprestimo`) com lock ordenado `Livro → Emprestimo` (`select_for_update()`), `F()`, idempotência na devolução e e-mail em `transaction.on_commit()`, endpoints `/api/emprestimos/*` + `/api/gestao/emprestimos/`, management command `atualizar_atrasos` e testes ACID + concorrência em PostgreSQL.
+> - **Épico 4 (`T4.1` e `T4.2`) — ✅ CONCLUÍDAS *(Empréstimos ACID + Bucket MinIO/S3 + Leitura/Download Protegidos)*:** Camada transacional em `apps/arandu/services.py` (`sincronizar_atrasos`, `solicitar_emprestimo`, `devolver_emprestimo`, `renovar_emprestimo`) com lock ordenado `Livro → Emprestimo`, endpoints `/api/emprestimos/*` + `/api/gestao/emprestimos/`, management command `atualizar_atrasos`, storage S3-compatível em `apps/arandu/storage.py` (bucket `arandu-acervo` no MinIO local `arandu_minio`/`arandu_minio_init` com prefixos `public/` e `private/`, pronto para AWS S3), streaming protegido via `/api/livros/<uuid>/ler/` + `/api/livros/<uuid>/download/` gravando `RegistroAcesso`, e testes ACID + concorrência + storage + endpoints protegidos.
 > - **Épico 5 (`T5.1`) — ✅ IMPLEMENTADA *(Django Admin Avançado)*:** Todos os 9 modelos customizados com `fieldsets`, `TabularInline`, `autocomplete_fields`, provisionamento unificado de Professores/Bibliotecários pelo Superusuário via `services.py`, actions ACID (devolução idempotente + sincronização de atrasos + ativar/desativar contas e obras) com feedback via `django.contrib.messages` e testes em `apps/contas/tests.py` + `apps/arandu/tests.py`.
 > - **Correções de DX incluídas:** `init-services-projetosd-web.sh` normalizado para LF com `.gitattributes` (`*.sh text eol=lf`) e `manage.py` sem travar em `debugpy.wait_for_client()` (ativável via `DEBUGPY_WAIT_FOR_CLIENT=1`).
-> - **NÃO recrie** esses arquivos, modelos ou migrações. Próximas tasks: **`T4.2`**, **`T3.3`**, **`T4.3`** ou **`T5.2` / `T5.3`**.
-> - **Ao subir o Docker localmente após puxar este commit (dentro de `backend/Arandu`):** rode `docker compose build web && docker compose up -d projetosd_db web && docker exec web python manage.py migrate`.
+> - **NÃO recrie** esses arquivos, modelos ou migrações. Próximas tasks: **`T3.3`**, **`T4.3`** ou **`T5.2` / `T5.3`**.
+> - **Ao subir o Docker localmente após puxar este commit (dentro de `backend/Arandu`):** rode `docker compose build web && docker compose up -d projetosd_db minio minio-init web && docker exec web python manage.py migrate`.
 
 ### Épico 1 — Fundação *(✅ CONCLUÍDO — desbloqueia o restante do time)*
 
@@ -256,13 +256,14 @@ Todas as listagens usam `page_size=12` (ajustável via `?page_size=`, máximo `5
   - [x] Criar management command `python manage.py atualizar_atrasos`.
 - **Critério de aceite:** Dois pedidos para livro com 1 exemplar só permitem 1 empréstimo; devolução dupla não ultrapassa `quantidade_total`; aluno com atraso não pode pegar novos livros.
 
-#### T4.2 — Endpoints Protegidos `/ler/` vs `/download/`
+#### T4.2 — Endpoints Protegidos `/ler/` vs `/download/` e Bucket MinIO/S3 — ✅ CONCLUÍDA
 - **Branch:** `feat/arandu-pdf-protegido`
-- **Arquivos:** `apps/arandu/views.py`
+- **Arquivos:** `apps/arandu/{storage.py,views.py,tests.py}`, `core/settings.py`, `requirements.txt`, `docker-compose.yml`, `docker-compose.override.yml`, `.env*.example`
 - **Escopo:**
-  - [ ] `GET /api/livros/<uuid>/ler/`: exclusivo para obras em **PDF**; exige empréstimo `ATIVO` válido, `IsBibliotecario` ou `dominio_publico=True`; grava `RegistroAcesso(LEITURA)` e retorna `FileResponse` `inline` com `Cache-Control: private, no-store` e `X-Content-Type-Options: nosniff`.
-  - [ ] `GET /api/livros/<uuid>/download/`: exige usuário autenticado + `dominio_publico=True` (download direto sem exigir empréstimo; `403` se `dominio_publico=False`), envia `Content-Type` adequado (`application/pdf` ou `application/epub+zip`), grava `RegistroAcesso(DOWNLOAD)` e retorna `FileResponse(..., as_attachment=True)`.
-- **Critério de aceite:** Obra com `dominio_publico=False` permite `200` em `/ler/` (com empréstimo ativo) e retorna `403` em `/download/`; obra com `dominio_publico=True` permite download direto (PDF ou EPUB).
+  - [x] `GET /api/livros/<uuid>/ler/`: exclusivo para obras em **PDF**; exige empréstimo `ATIVO` válido, `IsBibliotecario` ou `dominio_publico=True`; grava `RegistroAcesso(LEITURA)` e retorna `FileResponse` `inline` com `Cache-Control: private, no-store` e `X-Content-Type-Options: nosniff`.
+  - [x] `GET /api/livros/<uuid>/download/`: exige usuário autenticado + `dominio_publico=True` (download direto sem exigir empréstimo; `403` se `dominio_publico=False`), envia `Content-Type` adequado (`application/pdf` ou `application/epub+zip`), grava `RegistroAcesso(DOWNLOAD)` e retorna `FileResponse(..., as_attachment=True)`.
+  - [x] Configurar bucket S3-compatível no Docker dev (`arandu_minio` + `arandu_minio_init`, bucket `arandu-acervo`, prefixo `public/` com leitura para capas e `private/` totalmente bloqueado para PDFs/EPUBs via `PrivateMediaStorage`, portas locais `19000` API / `19001` Console).
+- **Critério de aceite:** Obra com `dominio_publico=False` permite `200` em `/ler/` (com empréstimo ativo) e retorna `403` em `/download/`; obra com `dominio_publico=True` permite download direto (PDF ou EPUB); arquivos gravados no bucket privado retornam `403` em acesso anônimo direto.
 
 #### T4.3 — API Pública, Sessão Anônima, i18n e Comprovante Django *(Desejáveis + Requisitos Django)*
 - **Branch:** `feat/arandu-publico-i18n`
