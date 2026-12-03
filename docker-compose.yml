@@ -59,11 +59,22 @@ services:
     environment:
       - DEBUG
       - IS_PRODUCTION
+      - ALLOWED_HOSTS
+      - CSRF_TRUSTED_ORIGINS
+      - CORS_ALLOWED_ORIGINS
+      - FRONTEND_URL
+      - USE_HTTPS
+      - GUNICORN_WORKERS
+      - GUNICORN_LOG_LEVEL
       - PG_APP_USER
       - PG_APP_PASSWORD_FILE=/run/secrets/pgapp_pass
       - SECRET_KEY_FILE=/run/secrets/django_secret_key
+      - EMAIL_HOST
+      - EMAIL_PORT
+      - EMAIL_USE_TLS
       - EMAIL_HOST_USER
       - DEFAULT_FROM_EMAIL
+      - DEFAULT_REPLY_TO
       - EMAIL_HOST_PASSWORD_FILE=/run/secrets/email_pass
       - USE_S3_STORAGE
       - AWS_ACCESS_KEY_ID
@@ -97,7 +108,7 @@ services:
     environment:
       - DOMAIN_NAME
       - SSL_ENV=${ENV_NAME}
-      - SSL_SUBDOMAINS=www,adm,api,status
+      - SSL_SUBDOMAINS=${SSL_SUBDOMAINS:-www,api}
       - SSL_ACCOUNT_EMAIL
       - SSL_CA_DOMAIN
       - SSL_RELOAD_CMD
@@ -126,7 +137,7 @@ services:
       - NG_TPL_STATUS_DOMAIN=status.${DOMAIN_NAME}
       - NG_TPL_WEB_HOST=web:8000
       - NG_TPL_ADM_HOST=pgadmin:80
-      - NG_TPL_API_HOST=api:80
+      - NG_TPL_API_HOST=${NG_TPL_API_HOST:-web:8000}
       - NG_TPL_STATUS_HOST=web:80
     ports:
       - "80:80"

@@ -1,0 +1,21 @@
+services:
+  projetosd_db:
+    restart: unless-stopped
+
+  pgadmin:
+    restart: unless-stopped
+
+  web:
+    restart: unless-stopped
+    ports: !reset []
+    command: bash -c "python3 manage.py migrate --noinput && python3 manage.py collectstatic --noinput && gunicorn --config gunicorn-cfg.py core.wsgi"
+
+  ssl:
+    restart: unless-stopped
+
+  proxy:
+    restart: unless-stopped
+    depends_on:
+      - web
+    volumes:
+      - "${FRONTEND_DIR:-/srv/arandu/frontend}:/usr/share/nginx/html/arandu:ro"

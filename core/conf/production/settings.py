@@ -12,7 +12,11 @@ def readSecret(envvarname: str):
     return str(open(os.environ[envvarname], 'rb').read(), encoding='ascii').strip()
 
 # python -c "import secrets; print(secrets.token_urlsafe())"
-SECRET_KEY = "hLwoS-HbZx4eNUTqrM3osPFdHQamfLcYo38iugUCX4d"
+SECRET_KEY = (
+    readSecret('SECRET_KEY_FILE')
+    if os.getenv('SECRET_KEY_FILE') and os.path.exists(os.environ['SECRET_KEY_FILE'])
+    else os.getenv('SECRET_KEY', 'hLwoS-HbZx4eNUTqrM3osPFdHQamfLcYo38iugUCX4d')
+)
 
 # SECURITY WARNING: don't run with debug turned on in production!
 #DEBUG = os.getenv("DEBUG", 'False').lower() in ('1', 'true', 't', 'yes', 'y')
@@ -30,6 +34,13 @@ CORS_ALLOWED_ORIGINS = [
 ]
 
 ACCOUNT_DEFAULT_HTTP_PROTOCOL='https'
+
+USE_HTTPS = os.getenv('USE_HTTPS', 'True').lower() in ('1', 'true', 't', 'yes', 'y')
+if USE_HTTPS:
+    SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
+    USE_X_FORWARDED_HOST = True
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
