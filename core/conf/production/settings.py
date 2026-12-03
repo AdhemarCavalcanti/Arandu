@@ -151,7 +151,8 @@ STATIC_ROOT = os.path.join(BASE_DIR, 'staticfiles')
 STATIC_URL = '/static/'
 
 # Extra places for collectstatic to find static files.
-STATICFILES_DIRS = (os.path.join(BASE_DIR, 'apps/static'),)
+_apps_static = os.path.join(BASE_DIR, 'apps/static')
+STATICFILES_DIRS = (_apps_static,) if os.path.isdir(_apps_static) else ()
 
 # Media files (PDFs e Capas dos Livros)
 MEDIA_URL = '/media/'
