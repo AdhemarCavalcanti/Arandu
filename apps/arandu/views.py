@@ -27,6 +27,12 @@ from rest_framework.views import APIView
 from apps.contas.models import PerfilUsuario
 from apps.contas.permissions import IsBibliotecario, IsUsuarioAtivo, obter_perfil_usuario
 
+from .dominio_publico import (
+    AUTORES_BRASILEIROS_REFERENCIA,
+    ErroIntegracaoDominioPublico,
+    buscar_livro_por_isbn,
+    buscar_obras_internet_archive,
+)
 from .filters import EmprestimoFilter, EmprestimoGestaoFilter, LivroFilter, LivroGestaoFilter
 from .models import Autor, Avaliacao, Categoria, Editora, Emprestimo, Livro, RegistroAcesso
 from .serializers import (
@@ -635,6 +641,69 @@ class LivroGestaoViewSet(
         livro_anotado = self.get_queryset().get(pk=livro.pk)
         dados = LivroGestaoSerializer(livro_anotado, context=self.get_serializer_context()).data
         return Response(dados, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=['Gestão — Acervo'],
+        summary='Pesquisar obras em português (PDF) no Internet Archive para conferência',
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='buscar-dominio-publico',
+        url_name='buscar-dominio-publico',
+    )
+    def buscar_dominio_publico(self, request):
+        termo = (request.query_params.get('q') or '').strip()
+        try:
+            limite = int(request.query_params.get('limite', 8))
+        except (TypeError, ValueError):
+            limite = 8
+
+        try:
+            resultados = buscar_obras_internet_archive(termo, limite=limite)
+        except ErroIntegracaoDominioPublico as exc:
+            return Response(
+                {'detail': str(exc.message)},
+                status=exc.status_code,
+            )
+
+        return Response(
+            {
+                'resultados': resultados,
+                'autores_referencia': list(AUTORES_BRASILEIROS_REFERENCIA),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @extend_schema(
+        tags=['Gestão — Acervo'],
+        summary='Consultar metadados bibliográficos por ISBN (Google Books com fallback Open Library)',
+        responses={200: OpenApiTypes.OBJECT},
+    )
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='buscar-isbn',
+        url_name='buscar-isbn',
+    )
+    def buscar_isbn(self, request):
+        isbn = (request.query_params.get('isbn') or '').strip()
+        try:
+            resultado = buscar_livro_por_isbn(isbn)
+        except ErroIntegracaoDominioPublico as exc:
+            return Response(
+                {'detail': str(exc.message)},
+                status=exc.status_code,
+            )
+
+        if resultado is None:
+            return Response(
+                {'detail': _('Nenhum livro encontrado para o ISBN informado.')},
+                status=status.HTTP_404_NOT_FOUND,
+            )
+
+        return Response(resultado, status=status.HTTP_200_OK)
 
 
 class GestaoResumoView(APIView):
